@@ -194,6 +194,39 @@ export function loadConfig(env: Env = process.env): Config {
 
 const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
 
+export interface BarFieldEntry {
+  meaning: string;
+  per?: string;
+  digits?: number;
+}
+
+/**
+ * get_server_config's `barFields`: projectx-mcp's own words for the few get_bars flow fields a reader needs, word for
+ * word and key for key (projectx-mcp src/config.ts#barFields; live is the reference: change them only with live, and
+ * test/vectors/projectx-config/bar-fields.json, copied from live, pins them). { "<dotted path on a bar>": { meaning,
+ * per?, digits? } }, the broker interface's rules. `largePrint` is the large-print threshold in effect
+ * (config.flowLargePrint, BACKTESTER_FLOW_LARGE_PRINT; set it equal to live's PROJECTX_FLOW_LARGE_PRINT), so the words
+ * state the one the values use. The large-print shares are shown per `flow.volume`, never `v`: a micro's `v` is its own
+ * volume while its flow is its full-size contract's. The words name no source of the sides: here they are inferred
+ * (orderFlow.note says so).
+ */
+export function barFields(largePrint: number): Record<string, BarFieldEntry> {
+  const large = (side: "buyer" | "seller") =>
+    `Share (0 to 1) of the bar's traded volume in ${side}-initiated prints of at least ${largePrint} contracts each. Null when the bar is not complete or had no trades.`;
+  return {
+    "flow.ofiTrade": {
+      digits: 2,
+      meaning:
+        "Buyer-initiated minus seller-initiated traded volume over their sum for this bar, -1 to 1: positive = buyers traded more, near 0 = about even. Null when the bar is not complete or had no trades. A micro's bar shows its full-size contract's trades.",
+    },
+    "flow.complete": {
+      meaning: "True when every minute of the bar is complete in this server's data; when false, the bar's other flow values are null and say nothing.",
+    },
+    "flow.largeBuy": { per: "flow.volume", digits: 3, meaning: large("buyer") },
+    "flow.largeSell": { per: "flow.volume", digits: 3, meaning: large("seller") },
+  };
+}
+
 /** Config safe to show the model. The interface's fields first, then the replay's own. */
 export function publicConfig(c: Config) {
   return {
@@ -218,5 +251,7 @@ export function publicConfig(c: Config) {
     marketFill: c.marketFill,
     store: c.useStore ? "on" : "off",
     flow: { largePrint: c.flowLargePrint, source: "history" as const, barsOrderFlow: c.barsOrderFlow, barsFlowWindows: c.barsFlowWindows },
+    // live's words for get_bars' flow fields, with the large-print threshold in effect.
+    barFields: barFields(c.flowLargePrint),
   };
 }

@@ -75,7 +75,8 @@ the ProjectX REST client.
   temp folders, `orderbook.ts` and `storefixture.ts` tiny synthetic order-book
   parquet and a store built from it; `vectors.test.ts` runs projectx-mcp's golden order-flow vectors
   (`test/vectors/projectx/`, through the converter `flowvectors.ts`; `PROJECTX_MCP_DIR` adds a byte-identity check
-  against the pinned projectx-mcp commit).
+  against the pinned projectx-mcp commit); `barfields.test.ts` checks `get_server_config.barFields` against projectx-mcp's
+  bar-fields vector (`test/vectors/projectx-config/bar-fields.json`, its own folder; always run).
 
 ## Commands
 

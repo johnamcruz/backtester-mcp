@@ -1,0 +1,161 @@
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { barFields, loadConfig, publicConfig } from "../src/config.js";
+import { flat, setup, writeData } from "./helpers.js";
+import { Z, builtStore } from "./storefixture.js";
+
+/**
+ * get_server_config's barFields: projectx-mcp's (live's) words for the bar flow fields a reader needs, reproduced word
+ * for word and key for key (live is the reference). The copy in test/vectors/projectx-config/ is projectx-mcp's
+ * vectors/config/bar-fields.json at PX_BAR_FIELDS_COMMIT, byte for byte (pinned by its sha256 below, so it is checked in
+ * every run with no other checkout); its own folder keeps vectors.test.ts's list of the four flow vectors unchanged.
+ * The rules below are the trading harness's broker interface rules for barFields (scripts/lib/broker/interface.js
+ * barFieldProblems), ported, plus the harness's print limits (a meaning of at most 250 characters, at most 6 entries:
+ * config/runner.json brokerFieldChars, brokerFieldsShown); with FTH_HARNESS_DIR set, the harness's own code checks them too.
+ * With PROJECTX_MCP_DIR set, bars-parity.test.ts compares barFields with live's own function.
+ */
+export const PX_BAR_FIELDS_COMMIT = "3018c58100e2b5cef74c5f51cd1cea067f718715"; // projectx-mcp feat/bar-field-words (PR #9)
+const VECTOR = join(import.meta.dirname, "vectors", "projectx-config", "bar-fields.json");
+const VECTOR_SHA256 = "7710c465a4ada1668fc5e58f948cff88c97c4f1a8c81eccbf0a01d92fae0cab6";
+const VECTOR_SCHEMA = "projectx-bar-fields-vector/1";
+
+const PATH = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*$/;
+const DIGITS = /^[0-6]$/;
+const MEANING_MAX = 250;
+const ENTRIES_MAX = 6;
+function barFieldProblems(v: unknown): string[] {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return ["barFields is not an object"];
+  const out: string[] = [];
+  const entries = Object.entries(v as Record<string, any>);
+  if (entries.length > ENTRIES_MAX) out.push(`more than ${ENTRIES_MAX} entries`);
+  for (const [path, e] of entries) {
+    if (!PATH.test(path)) out.push(`${JSON.stringify(path)} is not a dotted path`);
+    else if (e === null || typeof e !== "object" || Array.isArray(e)) out.push(`${path}: not an object`);
+    else if (typeof e.meaning !== "string" || !e.meaning.trim() || /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(e.meaning)) out.push(`${path}: meaning is not a non-empty one-line string`);
+    else if (e.meaning.length > MEANING_MAX) out.push(`${path}: meaning is over ${MEANING_MAX} characters`);
+    else if (e.per !== undefined && (typeof e.per !== "string" || !PATH.test(e.per))) out.push(`${path}: per is not a dotted path`);
+    else if (e.digits !== undefined && (!Number.isInteger(e.digits) || !DIGITS.test(String(e.digits)))) out.push(`${path}: digits is not a whole number 0 to 6`);
+    else if (e.per !== undefined && e.digits === undefined) out.push(`${path}: a field with per states its digits`);
+  }
+  return out;
+}
+
+const raw = () => readFileSync(VECTOR);
+const load = () => JSON.parse(raw().toString("utf8"));
+/** Key order counts: compare as JSON text, never with toEqual (which ignores it). */
+const text = (x: unknown) => JSON.stringify(x);
+const base = { BACKTESTER_DATA_DIR: "/data", BACKTESTER_NOW: "2024-03-05T15:00:00Z" };
+const at = (obj: unknown, path: string): unknown => path.split(".").reduce<any>((o, k) => (o !== null && typeof o === "object" && k in o ? o[k] : undefined), obj);
+
+describe("the bar-fields vector (copied from projectx-mcp)", () => {
+  it("is live's file byte for byte, alone in its folder, at the default threshold and one other", () => {
+    expect(readdirSync(join(import.meta.dirname, "vectors", "projectx-config"))).toEqual(["bar-fields.json"]);
+    expect(createHash("sha256").update(raw()).digest("hex")).toBe(VECTOR_SHA256);
+    const v = load();
+    expect(v.schema).toBe(VECTOR_SCHEMA);
+    expect(v.name).toBe("bar-fields");
+    expect(v.cases.map((c: any) => c.config.largePrint)).toEqual([10, 25]);
+  });
+
+  it("this server reproduces every case exactly, key order included, from BACKTESTER_FLOW_LARGE_PRINT", () => {
+    const cases = load().cases;
+    expect(cases.length).toBe(2);
+    for (const c of cases) {
+      const n = c.config.largePrint;
+      expect(text(barFields(n)), `largePrint ${n}`).toBe(text(c.barFields));
+      expect(text(publicConfig(loadConfig({ ...base, BACKTESTER_FLOW_LARGE_PRINT: String(n) })).barFields), `env ${n}`).toBe(text(c.barFields));
+      expect(barFieldProblems(c.barFields)).toEqual([]);
+    }
+    // The default threshold is the vector's first case (both servers default to 10).
+    expect(text(publicConfig(loadConfig(base)).barFields)).toBe(text(cases[0].barFields));
+  });
+});
+
+describe("barFields", () => {
+  it("carry the large-print threshold in effect and stay valid at any threshold", () => {
+    expect(barFields(40)["flow.largeBuy"].meaning).toContain("buyer-initiated prints of at least 40 contracts each.");
+    expect(barFields(40)["flow.largeSell"].meaning).toContain("seller-initiated prints of at least 40 contracts each.");
+    expect(text(barFields(7))).not.toContain("at least 10 ");
+    for (const n of [0, 1, 10, 25, 1000, 123456789]) expect(barFieldProblems(barFields(n))).toEqual([]);
+  });
+
+  it("sit after flow in publicConfig, as live's", () => {
+    expect(Object.keys(publicConfig(loadConfig(base))).slice(-2)).toEqual(["flow", "barFields"]);
+  });
+
+  it("the ported rules refuse what the interface refuses", () => {
+    const ok = { meaning: "a value" };
+    for (const bad of [
+      null,
+      [],
+      { "flow.x": { meaning: "" } },
+      { "flow.x": { meaning: "   " } },
+      { "flow.x": { meaning: "a\tb" } },
+      { "flow.x": { meaning: "a\nb" } },
+      { "flow.x": { meaning: "a\u2028b" } },
+      { "flow.x": { meaning: "a\u2029b" } },
+      { "flow.x": { meaning: "a\u200bb" } },
+      { "flow.x": { meaning: "a\u202eb" } },
+      { "flow.x": { meaning: "x".repeat(251) } },
+      { "flow..x": ok },
+      { "1flow": ok },
+      { "flow.x": { ...ok, per: "flow volume", digits: 2 } },
+      { "flow.x": { ...ok, per: "flow.volume" } },
+      { "flow.x": { ...ok, digits: 7 } },
+      { "flow.x": { ...ok, digits: 1.5 } },
+      { "flow.x": null },
+      Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`f${i}`, ok])),
+    ]) expect(barFieldProblems(bad), JSON.stringify(bad)).not.toEqual([]);
+    expect(barFieldProblems({ "flow.x": { meaning: "x".repeat(250), per: "v", digits: 0 } })).toEqual([]);
+  });
+});
+
+describe("get_server_config barFields", () => {
+  it("serves them, valid, built from the server's config", async () => {
+    const cases = load().cases;
+    const served = (await (await setup()).call("get_server_config")).data;
+    expect(text(served.barFields)).toBe(text(cases[0].barFields));
+    expect(barFieldProblems(served.barFields)).toEqual([]);
+    const at25 = (await (await setup({ env: { BACKTESTER_FLOW_LARGE_PRINT: "25" } })).call("get_server_config")).data;
+    expect(text(at25.barFields)).toBe(text(cases[1].barFields));
+    // The threshold the words state is the one the bars' flow uses.
+    expect(at25.flow.largePrint).toBe(25);
+  });
+
+  it("every field and every per path is on a complete MNQ flow bar this server serves", async () => {
+    const b = await builtStore();
+    writeData(b.dataDir, { NQ: flat(Z("2024-03-05T14:00:00Z"), 60, 20000) });
+    const { call } = await setup({ dir: b.dir, now: Z("2024-03-07T14:35:00Z"), env: { BACKTESTER_DATA_DIR: b.dataDir } });
+    const fields = (await call("get_server_config")).data.barFields as Record<string, { per?: string }>;
+    const bars = (await call("get_bars", { contractId: "BT.MNQ.H24", unit: "minute", unitNumber: 1, limit: 10, includeOrderFlow: true })).data.bars;
+    const complete = bars.filter((x: any) => x.flow?.complete === true && x.flow.volume > 0);
+    expect(complete.length).toBeGreaterThan(0);
+    for (const bar of complete) {
+      for (const [path, e] of Object.entries(fields)) {
+        expect(typeof at(bar, path), path).not.toBe("undefined");
+        if (e.per) expect(typeof at(bar, e.per), e.per).toBe("number");
+      }
+      // A large-print share is a share: at most the bar's flow volume.
+      expect(bar.flow.largeBuy + bar.flow.largeSell).toBeLessThanOrEqual(bar.flow.volume);
+    }
+  });
+
+  const harness = process.env.FTH_HARNESS_DIR ?? "";
+  const iface = join(harness, "scripts", "lib", "broker", "interface.js");
+  it.skipIf(!harness)("pass the harness's own barFieldProblems and barFieldDocsOf (FTH_HARNESS_DIR)", async () => {
+    expect(existsSync(iface), `${iface}: not a harness checkout`).toBe(true);
+    const req = createRequire(import.meta.url);
+    const { barFieldProblems: theirs } = req(iface);
+    const { barFieldDocsOf } = req(join(harness, "scripts", "lib", "trading", "broker-fields.js"));
+    for (const n of ["10", "25", "1"]) {
+      const served = (await (await setup({ env: { BACKTESTER_FLOW_LARGE_PRINT: n } })).call("get_server_config")).data;
+      expect(theirs(served.barFields), n).toEqual([]);
+      const { docs, dropped } = barFieldDocsOf(served);
+      expect(dropped, n).toEqual([]);
+      expect(Object.keys(docs)).toEqual(Object.keys(served.barFields));
+    }
+  });
+});
