@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -17,13 +18,15 @@ import { Z, builtStore } from "./storefixture.js";
  * config/runner.json brokerFieldChars, brokerFieldsShown); with FTH_HARNESS_DIR set, the harness's own code checks them too.
  * With PROJECTX_MCP_DIR set, bars-parity.test.ts compares barFields with live's own function.
  */
-export const PX_BAR_FIELDS_COMMIT = "3018c58100e2b5cef74c5f51cd1cea067f718715"; // projectx-mcp feat/bar-field-words (PR #9)
+export const PX_BAR_FIELDS_COMMIT = "3018c58100e2b5cef74c5f51cd1cea067f718715"; // on projectx-mcp main (PR #9, merged as 80bef16)
 const VECTOR = join(import.meta.dirname, "vectors", "projectx-config", "bar-fields.json");
 const VECTOR_SHA256 = "7710c465a4ada1668fc5e58f948cff88c97c4f1a8c81eccbf0a01d92fae0cab6";
 const VECTOR_SCHEMA = "projectx-bar-fields-vector/1";
 
 const PATH = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*$/;
 const DIGITS = /^[0-6]$/;
+// Copies of the harness's prompt settings (config/runner.json brokerFieldChars, brokerFieldsShown): they do not follow the
+// harness if it tightens them. The FTH_HARNESS_DIR run below (the harness's own barFieldDocsOf) is the real check.
 const MEANING_MAX = 250;
 const ENTRIES_MAX = 6;
 function barFieldProblems(v: unknown): string[] {
@@ -58,6 +61,12 @@ describe("the bar-fields vector (copied from projectx-mcp)", () => {
     expect(v.schema).toBe(VECTOR_SCHEMA);
     expect(v.name).toBe("bar-fields");
     expect(v.cases.map((c: any) => c.config.largePrint)).toEqual([10, 25]);
+  });
+
+  it.skipIf(!process.env.PROJECTX_MCP_DIR)(`is byte-identical to projectx-mcp's vectors/config/bar-fields.json at ${PX_BAR_FIELDS_COMMIT.slice(0, 7)} (PROJECTX_MCP_DIR)`, () => {
+    // git show fails (and so this test) when the checkout lacks the commit.
+    const theirs = execFileSync("git", ["-C", process.env.PROJECTX_MCP_DIR as string, "show", `${PX_BAR_FIELDS_COMMIT}:vectors/config/bar-fields.json`], { stdio: ["ignore", "pipe", "pipe"] });
+    expect(theirs.equals(raw())).toBe(true);
   });
 
   it("this server reproduces every case exactly, key order included, from BACKTESTER_FLOW_LARGE_PRINT", () => {

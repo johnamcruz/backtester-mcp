@@ -136,7 +136,10 @@ BACKTESTER_DATA_DIR=<data> BACKTESTER_NOW=2024-03-05T15:00:00Z BACKTESTER_STATE_
 Every coding agent and every person changing this repository does both of
 these before opening or updating a pull request, every time:
 
-1. **Regression.** `npm run typecheck`, `npm test`, and `npm run build` pass,
+1. **Regression.** `npm run typecheck`, `npm test`, and `npm run build` pass
+   (`npm test` also with `PROJECTX_MCP_DIR` and `FTH_HARNESS_DIR` set to
+   checkouts of projectx-mcp and the harness: only that run compares the copied
+   vectors and `barFields` with live's, and the words with the harness's own rules),
    and the harness's `scripts/check-broker-mcp.js` reports
    `conforms to the broker MCP interface` against the built server (command
    above, with real or synthetic data and a clock in session).
