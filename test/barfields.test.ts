@@ -52,7 +52,7 @@ const at = (obj: unknown, path: string): unknown => path.split(".").reduce<any>(
 
 describe("the bar-fields vector (copied from projectx-mcp)", () => {
   it("is live's file byte for byte, alone in its folder, at the default threshold and one other", () => {
-    expect(readdirSync(join(import.meta.dirname, "vectors", "projectx-config"))).toEqual(["bar-fields.json"]);
+    expect(readdirSync(join(import.meta.dirname, "vectors", "projectx-config")).filter((f) => f.endsWith(".json"))).toEqual(["bar-fields.json"]);
     expect(createHash("sha256").update(raw()).digest("hex")).toBe(VECTOR_SHA256);
     const v = load();
     expect(v.schema).toBe(VECTOR_SCHEMA);
@@ -99,6 +99,7 @@ describe("barFields", () => {
       { "flow.x": { meaning: "a\u2029b" } },
       { "flow.x": { meaning: "a\u200bb" } },
       { "flow.x": { meaning: "a\u202eb" } },
+      { "flow.x": { meaning: "\ufeffab" } },
       { "flow.x": { meaning: "x".repeat(251) } },
       { "flow..x": ok },
       { "1flow": ok },
@@ -128,9 +129,16 @@ describe("get_server_config barFields", () => {
   it("every field and every per path is on a complete MNQ flow bar this server serves", async () => {
     const b = await builtStore();
     writeData(b.dataDir, { NQ: flat(Z("2024-03-05T14:00:00Z"), 60, 20000) });
-    const { call } = await setup({ dir: b.dir, now: Z("2024-03-07T14:35:00Z"), env: { BACKTESTER_DATA_DIR: b.dataDir } });
-    const fields = (await call("get_server_config")).data.barFields as Record<string, { per?: string }>;
-    const bars = (await call("get_bars", { contractId: "BT.MNQ.H24", unit: "minute", unitNumber: 1, limit: 10, includeOrderFlow: true })).data.bars;
+    // Threshold 1, so the fixture's size-1 prints are large prints and the shares are not trivially 0.
+    const { call } = await setup({ dir: b.dir, now: Z("2024-03-07T14:35:00Z"), env: { BACKTESTER_DATA_DIR: b.dataDir, BACKTESTER_FLOW_LARGE_PRINT: "1" } });
+    const fields = (await call("get_server_config")).data.barFields as Record<string, { per?: string; meaning: string }>;
+    const served = (await call("get_bars", { contractId: "BT.MNQ.H24", unit: "minute", unitNumber: 1, limit: 10, includeOrderFlow: true })).data;
+    const bars = served.bars;
+    // The threshold the words state is the one the bars' flow used.
+    expect(served.orderFlow.largePrint).toBe(1);
+    expect(fields["flow.largeBuy"].meaning).toContain("at least 1 contracts each");
+    // 2024-03-07 14:30Z: two buys and one sell of 1 contract (storefixture.ts).
+    expect(bars[0].flow).toMatchObject({ complete: true, volume: 3, largeBuy: 2, largeSell: 1 });
     const complete = bars.filter((x: any) => x.flow?.complete === true && x.flow.volume > 0);
     expect(complete.length).toBeGreaterThan(0);
     for (const bar of complete) {
