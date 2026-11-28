@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { barFields, loadConfig, publicConfig } from "../src/config.js";
 import { flat, setup, writeData } from "./helpers.js";
 import { Z, builtStore } from "./storefixture.js";
 
@@ -45,5 +46,22 @@ describe.skipIf(!DIR)("get_bars shape against projectx-mcp", () => {
         expect(keys(mine.bars[i].flow.windows["2"]), unit).toEqual(keys(ref.bars[i].flow.windows["2"]));
       }
     }
+  });
+});
+
+/**
+ * get_server_config's barFields against live's own function (projectx-mcp src/config.ts#barFields), when PROJECTX_MCP_DIR is
+ * set: the same words, the same key order, at the default threshold and others, and live's vector file byte for byte the copy
+ * here (barfields.test.ts checks the copy in every run). A checkout without barFields fails, never skips.
+ */
+describe.skipIf(!DIR)("barFields against projectx-mcp", () => {
+  it("are live's barFields exactly (key order included), and live's vector is the copy here", async () => {
+    const mod = await import(join(DIR as string, "src", "config.ts"));
+    expect(typeof mod.barFields, "projectx-mcp src/config.ts exports no barFields: update this test or that checkout").toBe("function");
+    for (const n of [10, 25, 1, 40]) expect(JSON.stringify(barFields(n)), `largePrint ${n}`).toBe(JSON.stringify(mod.barFields(n)));
+    const env = { BACKTESTER_DATA_DIR: "/data", BACKTESTER_NOW: "2024-03-05T15:00:00Z" };
+    expect(JSON.stringify(publicConfig(loadConfig(env)).barFields)).toBe(JSON.stringify(mod.barFields(10)));
+    const theirs = readFileSync(join(DIR as string, "vectors", "config", "bar-fields.json"));
+    expect(theirs.equals(readFileSync(join(import.meta.dirname, "vectors", "projectx-config", "bar-fields.json")))).toBe(true);
   });
 });
