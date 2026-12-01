@@ -4,7 +4,7 @@ import { buildStore } from "../src/storebuild.js";
 import { flat, setup, tmp, writeData } from "./helpers.js";
 import type { L1Row } from "./orderbook.js";
 import { writeSource } from "./orderbook.js";
-import { Z } from "./storefixture.js";
+import { Z, builtStore } from "./storefixture.js";
 
 /**
  * cvd, rthCvd, poc and the stacked imbalances through the whole replay path: synthetic order-book parquet -> the derived
@@ -59,8 +59,9 @@ function generate(seed: number, mode: Mode) {
   return { prints, days: { "2024-03-04": { l1: l1.filter((x) => x[0] < midnight) }, "2024-03-05": { l1: l1.filter((x) => x[0] >= midnight) } } };
 }
 
-async function world(seed: number, mode: Mode, now: string) {
+async function world(seed: number, mode: Mode, now: string, only?: string) {
   const g = generate(seed, mode);
+  if (only) for (const d of Object.keys(g.days)) if (d !== only) delete (g.days as Record<string, unknown>)[d];
   const dir = tmp("btm-flow-");
   const source = join(dir, "orderbook");
   const dataDir = join(dir, "data");
@@ -209,5 +210,60 @@ describe("cvd and rthCvd through the store and the replay clock", () => {
         else expect(b.flow.rthCvd, b.t).toBeNull();
       }
     }
+  }, 60_000);
+});
+
+describe("the session read-back of get_bars is what gives small calls their cvd and rthCvd (client.ts#barsWithFlow)", () => {
+  it.each([20, 60])("%i 3-minute bars late in the session: cvd and rthCvd are the sums from the session start and from 08:30 CT", async (limit) => {
+    // 20:00Z = 14:00 CT: the bars requested start at most 3 h after 08:30 CT, long after the session start.
+    const w = await world(23, "mixed", "2024-03-05T20:00:00Z");
+    const { bars, orderFlow } = await w.bars(3, { limit });
+    expect(bars).toHaveLength(limit);
+    expect(Date.parse(bars[0].t)).toBeGreaterThan(OPEN); // nothing of the bars' own range reaches 08:30 CT or the session start
+    expect(orderFlow.sessionNote).toBeUndefined();
+    for (const b of bars) {
+      const end = Date.parse(b.t) + 3 * MIN;
+      expect(b.flow.complete, b.t).toBe(true);
+      expect(b.flow.cvd, b.t).toBe(delta(w.g.prints, START, end));
+      expect(b.flow.rthCvd, b.t).toBe(delta(w.g.prints, OPEN, end));
+    }
+    // The same bars from a large call (which reads the whole session anyway) are identical.
+    const big = await w.bars(3, { limit: 600 });
+    expect(bars.map((b) => b.flow)).toEqual(big.bars.slice(-limit).map((b) => b.flow));
+  }, 60_000);
+
+  it("the reach is the replay clock's: the same bars a week later are out of reach (null, with the note), and the read-back is not attempted", async () => {
+    const w = await world(23, "mixed", "2024-03-05T20:00:00Z");
+    const near = await w.bars(3, { limit: 20 });
+    expect(near.bars.at(-1)!.flow.cvd).not.toBeNull();
+    const endTime = "2024-03-05T19:59:00Z";
+    w.setNow(Z("2024-03-12T20:00:00Z")); // a week on: M24 is the front, the H24 bars are history
+    const far = await w.bars(3, { limit: 20, endTime });
+    expect(far.bars.map((b) => b.t)).toEqual(near.bars.map((b) => b.t));
+    for (const b of far.bars) expect(b.flow, b.t).toMatchObject({ complete: true, cvd: null, rthCvd: null });
+    expect(far.orderFlow.sessionNote).toMatch(/last 4 calendar days' sessions/);
+    // poc and the other per-bar reads do not depend on the reach.
+    expect(far.bars.map((b) => b.flow.poc)).toEqual(near.bars.map((b) => b.flow.poc));
+  }, 60_000);
+
+  it("the note lists the days without flow in the bars' own range only, not the earlier days only the session sums read", async () => {
+    // Only Tuesday has order-book data: Monday (the session's first hours) has no flow in the store.
+    const w = await world(29, "mixed", "2024-03-05T20:00:00Z", "2024-03-05");
+    const late = await w.bars(3, { limit: 20 });
+    expect(late.orderFlow.note).not.toMatch(/without order flow in the store/);
+    expect(late.bars.every((b) => b.flow.complete && b.flow.cvd === null && b.flow.rthCvd !== null)).toBe(true);
+  }, 60_000);
+
+  it("a day of the bars' own range without flow is listed (a gap day served from the price CSV)", async () => {
+    const b = await builtStore();
+    writeData(b.dataDir, { NQ: [...flat(Z("2024-03-12T14:00:00Z"), 60, 20280), ...flat(Z("2024-03-13T14:00:00Z"), 30, 20300)] });
+    const env = { BACKTESTER_START: "2024-03-12T00:00:00Z", BACKTESTER_END: "2024-03-16T00:00:00Z" };
+    const { call } = await setup({ dir: b.dir, now: Z("2024-03-13T14:10:02Z"), env });
+    const got = (await call("get_bars", { contractId: "BT.MNQ.M24", unit: "minute", unitNumber: 1, limit: 20, includeOrderFlow: true, startTime: "2024-03-12T00:00:00Z", endTime: "2024-03-13T14:10:02Z" })).data;
+    expect(got.bars.some((x: any) => x.t.startsWith("2024-03-13"))).toBe(true);
+    expect(got.orderFlow.note).toMatch(/Trading days in the range without order flow in the store: 2024-03-13\.$/);
+    // Bars of the day before only: that day has flow, so nothing is listed (03-13 is after the range).
+    const before = (await call("get_bars", { contractId: "BT.MNQ.M24", unit: "minute", unitNumber: 1, limit: 20, includeOrderFlow: true, startTime: "2024-03-12T00:00:00Z", endTime: "2024-03-12T14:40:00Z" })).data;
+    expect(before.orderFlow.note).not.toMatch(/without order flow/);
   }, 60_000);
 });
