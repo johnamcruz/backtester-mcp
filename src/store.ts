@@ -28,6 +28,13 @@ import { scheduleOf, type RollSchedule, type RollTable } from "./rolltable.js";
  */
 
 export const STORE_FORMAT = 2;
+/**
+ * Flow day files kept decoded per DerivedStore (least recently used out first). A trading harness asks for about 21
+ * days of hour bars every cycle (30 ET days with weekends, plus the session read-back), so the bound covers at least 32
+ * ET days: below it every call re-decodes every day (447 hour bars: 93 -> 201 ms). A decoded day is about 3.5 MB of heap
+ * (per-minute columns with volume at price; measured on March 2024), so 48 days stay under ~170 MB however long a replay runs.
+ */
+export const FLOW_DAYS_CACHED = 48;
 export const L1_COLUMNS = ["ts", "type", "price", "vol"];
 export const L2_COLUMNS = ["ts", "side", "price", "vol", "depth", "act"];
 
@@ -211,7 +218,19 @@ export class DerivedStore {
     private readonly sourceDir: string | null = null,
     /** The root's price CSV (back-adjusted, continuous), for the store's days without order-book data; null: none. */
     private readonly prices: ((root: string, from: number, to: number) => BarSeries | null) | null = null,
+    /** How many decoded flow days to keep (least recently used out first). */
+    private readonly flowDaysCached: number = FLOW_DAYS_CACHED,
   ) {}
+
+  /** The decoded flow days held, least recently used first ("root.date"). */
+  flowDayKeys(): string[] {
+    return [...this.flowDays.keys()];
+  }
+
+  /** The number of decoded flow days held (a bound of `flowDaysCached`). */
+  flowDaysHeld(): number {
+    return this.flowDays.size;
+  }
 
   /** The manifest's gap days (gaps.l1) the store has no bars for, oldest first. */
   private gapDays(root: string): EtDate[] {
@@ -478,8 +497,13 @@ export class DerivedStore {
     if (m?.flow?.format !== FLOW_FORMAT || !schedule) return null;
     const read = (date: EtDate) => {
       const key = `${root}.${date}`;
-      if (!this.flowDays.has(key)) this.flowDays.set(key, readFlowDay(this.dataDir, root, date));
-      return this.flowDays.get(key) ?? null;
+      const held = this.flowDays.has(key);
+      const day = held ? (this.flowDays.get(key) ?? null) : readFlowDay(this.dataDir, root, date);
+      // Most recently used last; the oldest goes when over the bound.
+      this.flowDays.delete(key);
+      this.flowDays.set(key, day);
+      while (this.flowDays.size > Math.max(1, this.flowDaysCached)) this.flowDays.delete(this.flowDays.keys().next().value as string);
+      return day;
     };
     return flowRecords(read, m.flow, schedule, code, from, to, cutoff);
   }

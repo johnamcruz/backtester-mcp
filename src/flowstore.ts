@@ -27,7 +27,7 @@ import { L1_COLUMNS, L2_COLUMNS, storeDir, writeAtomic, type DayFile, type Sourc
  */
 
 /** Bump when the computation or the file layout changes: the store's flow is then rebuilt. */
-export const FLOW_FORMAT = 3;
+export const FLOW_FORMAT = 4;
 /** NQ's tick: the book's price grid. */
 export const FLOW_TICK = 0.25;
 
@@ -57,6 +57,8 @@ export interface FlowColumns {
   maxPrint: Array<number | null>;
   /** Per minute: [size, buy volume, sell volume]. */
   sizes: Array<Array<[number, number, number]>>;
+  /** Per minute: [price, bid-side volume (sell aggressor), ask-side volume (buy aggressor)], sided prints only (format 4). */
+  vap: Array<Array<[number, number, number]>>;
   ofiQuote: Array<number | null>;
   /** Time-weighted top-5 book imbalance; null on a day without L2. */
   imbalance: Array<number | null>;
@@ -176,7 +178,7 @@ export function computeFlowDay(day: DayFile, l1: Record<string, Float64Array> | 
     if (b === dayEnd) engine.advance(endUs);
     else engine.reset(endUs);
   });
-  const m: FlowColumns = { t: [], bv: [], sv: [], volume: [], trades: [], vwap: [], high: [], low: [], maxPrint: [], sizes: [], ofiQuote: [], imbalance: [], sideless: [], l1Events: [] };
+  const m: FlowColumns = { t: [], bv: [], sv: [], volume: [], trades: [], vwap: [], high: [], low: [], maxPrint: [], sizes: [], vap: [], ofiQuote: [], imbalance: [], sideless: [], l1Events: [] };
   for (const bkt of [...engine.buckets.values()].sort((x, y) => x.t - y.t)) {
     if (bkt.t < dayStart || bkt.t >= dayEnd) continue;
     const r = recordOf(bkt, true);
@@ -190,6 +192,7 @@ export function computeFlowDay(day: DayFile, l1: Record<string, Float64Array> | 
     m.low.push(r.low);
     m.maxPrint.push(r.maxPrint);
     m.sizes.push(r.sizes);
+    m.vap.push(r.vap);
     m.ofiQuote.push(r.ofiQuote);
     m.imbalance.push(book ? r.bookImbalance : null);
     m.sideless.push(r.sidelessVolume);
@@ -251,7 +254,13 @@ export function flowSummary(dataDir: string, root: string, days: DayFile[], sche
   for (const day of [...days].sort((a, b) => a.date.localeCompare(b.date))) {
     const f = readFlowDay(dataDir, root, day.date);
     const before = prev && prev.date === addDays(day.date, -1) ? prev : readFlowDay(dataDir, root, addDays(day.date, -1));
-    if (f && flowCurrent(f, day, before, schedule) && (!carryInto(day, before, schedule) || ok.includes(addDays(day.date, -1)))) ok.push(day.date);
+    // A day whose session continues from a day with L1 is listed only after that day is listed: a predecessor that is
+    // missing, stale or of another format (a partial rebuild after a FLOW_FORMAT bump) leaves the day built from no state.
+    const prevDate = addDays(day.date, -1);
+    const needsPrev = continuesFromPrevious(day, schedule) && days.some((d) => d.date === prevDate && d.l1);
+    // ...and also when the day was built from a carried state (the predecessor's file may remain after its day left the store).
+    const usesCarry = needsPrev || carryInto(day, before, schedule) !== null;
+    if (f && flowCurrent(f, day, before, schedule) && (!usesCarry || ok.includes(prevDate))) ok.push(day.date);
     prev = f;
   }
   return { format: FLOW_FORMAT, tick: FLOW_TICK, levels: BOOK_LEVELS, l1Grouping: L1_STATE_GROUPING, days: ok };
@@ -307,8 +316,9 @@ export function flowRecords(
         low: m.low[k],
         maxPrint: m.maxPrint[k],
         sizes: m.sizes[k],
-        // Volume at price (the footprint's) isn't stored: no tool here serves a footprint yet.
-        vap: [],
+        // Volume at price (the footprint's), for the bars' poc and stacked imbalances.
+        // A file without the column (never a current-format one) has no per-price data: poc and stacked are null.
+        vap: (m.vap?.[k] ?? undefined) as MinuteRecord["vap"],
         ofiQuote: m.ofiQuote[k],
         bookImbalance: m.imbalance[k],
         badTimestamps: 0,

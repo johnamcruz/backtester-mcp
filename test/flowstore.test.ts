@@ -4,11 +4,12 @@ import { describe, expect, it } from "vitest";
 import { etDayBounds, globexRanges, type EtDate } from "../src/calendar.js";
 import { FLOW_FORMAT, carryHash, computeFlowDay, flowCurrent, flowDayPath, flowRecords, flowSummary, readFlowDay, type FlowDay } from "../src/flowstore.js";
 import { NQ_SCHEDULE } from "../src/rolltable.js";
-import { DerivedStore, readDay, readManifest, type DayFile } from "../src/store.js";
+import { DerivedStore, FLOW_DAYS_CACHED, readDay, readManifest, type DayFile } from "../src/store.js";
 import { join } from "node:path";
 import { buildStore } from "../src/storebuild.js";
 import { runBuildStoreCli } from "../src/build-store.js";
 import type { L1Row, L2Row } from "./orderbook.js";
+import { flowBars } from "../src/flowtools.js";
 import { MIN, Z, builtStore, marchDays } from "./storefixture.js";
 
 /** Columns as the parquet reader returns them (ts in µs) from rows with ms times. */
@@ -86,6 +87,23 @@ describe("order flow of a store day", () => {
     expect(f.minutes.l1Events[f.minutes.t.indexOf(T + 2 * MIN)]).toBe(0);
     // Every stored minute is inside the day's Globex hours.
     expect(f.minutes.t.every((t) => globexRanges("2024-03-05").some(([a, b]) => t >= a && t < b))).toBe(true);
+  });
+
+  it("stores each minute's volume at price (sided prints only) and flowRecords serves it, so a bar's poc and stacked fields can be read", () => {
+    const { l1, l2 } = tuesday();
+    const f = flowOf("2024-03-05", l1, l2);
+    expect(FLOW_FORMAT).toBe(4);
+    // T: a buy of 3 at the ask 18000.25 and a sell of 2 at the bid 18000: [price, bid-side (sell) volume, ask-side (buy) volume].
+    expect(f.minutes.vap[f.minutes.t.indexOf(T)].sort((a, b) => a[0] - b[0])).toEqual([[18000, 2, 0], [18000.25, 0, 3]]);
+    // T+1: the up-tick print inside the spread is a buy at 18000.5.
+    expect(f.minutes.vap[f.minutes.t.indexOf(T + MIN)]).toEqual([[18000.5, 0, 1]]);
+    // Per minute the sided sum is the minute's bv + sv (the bars' per-price availability check).
+    f.minutes.t.forEach((_, k) => expect(f.minutes.vap[k].reduce((v, [, b, a]) => v + b + a, 0)).toBe(f.minutes.bv[k] + f.minutes.sv[k]));
+    const { byMinute } = flowRecords(reader(f), summaryOf(f), NQ_SCHEDULE, "H24", T, T + MIN, T + 10 * MIN);
+    expect(byMinute.get(T)!.vap.sort((a, b) => a[0] - b[0])).toEqual([[18000, 2, 0], [18000.25, 0, 3]]);
+    // A minute at or after the clock is an empty incomplete record: no per-price volume leaks past it.
+    const cut = flowRecords(reader(f), summaryOf(f), NQ_SCHEDULE, "H24", T, T + MIN, T + MIN).byMinute;
+    expect(cut.get(T + MIN)).toMatchObject({ complete: false, vap: [], bv: 0 });
   });
 
   it("a day without L2 has a null imbalance (ofiQuote still from L1)", () => {
@@ -285,6 +303,81 @@ describe("flow build in the store", () => {
     const days = ["2024-03-07", "2024-03-08", "2024-03-09"].map((d) => readDay(b.dataDir, "NQ", d) as DayFile);
     expect(flowCurrent(readFlowDay(b.dataDir, "NQ", "2024-03-08"), days[1], readFlowDay(b.dataDir, "NQ", "2024-03-07"), NQ_SCHEDULE)).toBe(true);
     expect(flowSummary(b.dataDir, "NQ", days, NQ_SCHEDULE).days).toEqual(["2024-03-09"]);
+  });
+
+  it("a day built from a carried state is not listed when its predecessor left the store's days (its flow file remains)", async () => {
+    const b = await builtStore();
+    const all = ["2024-03-07", "2024-03-08", "2024-03-09", "2024-03-10", "2024-03-11", "2024-03-12"].map((d) => readDay(b.dataDir, "NQ", d) as DayFile);
+    expect(flowSummary(b.dataDir, "NQ", all, NQ_SCHEDULE).days).toEqual(all.map((d) => d.date));
+    // 03-07 dropped (its source changed or is gone): 03-08 was built from its end state, so it is no longer known good.
+    const no07 = flowSummary(b.dataDir, "NQ", all.filter((d) => d.date !== "2024-03-07"), NQ_SCHEDULE).days;
+    expect(no07).not.toContain("2024-03-08");
+    expect(no07).toContain("2024-03-12");
+    // 03-11 dropped: 03-12 continues its session.
+    const no11 = flowSummary(b.dataDir, "NQ", all.filter((d) => d.date !== "2024-03-11"), NQ_SCHEDULE).days;
+    expect(no11).not.toContain("2024-03-12");
+    expect(no11).toContain("2024-03-08");
+    // The weekend and the roll stay as they were: 03-09, 03-10 and 03-11 start fresh (no carry), whatever happens around them.
+    expect(no07).toEqual(expect.arrayContaining(["2024-03-09", "2024-03-10", "2024-03-11"]));
+  });
+
+  it("a day built with no start state after a predecessor of another format (a partial rebuild after a FLOW_FORMAT bump) is not listed", async () => {
+    const b = await builtStore();
+    const p7 = flowDayPath(b.dataDir, "NQ", "2024-03-07");
+    const p8 = flowDayPath(b.dataDir, "NQ", "2024-03-08");
+    const f7 = readFlowDay(b.dataDir, "NQ", "2024-03-07") as FlowDay;
+    const f8 = readFlowDay(b.dataDir, "NQ", "2024-03-08") as FlowDay;
+    // 03-07 is an old (format 3) file nobody rebuilt; 03-08 was built from no state, because its predecessor read as absent.
+    writeFileSync(p7, gzipSync(JSON.stringify({ ...f7, format: FLOW_FORMAT - 1 })));
+    writeFileSync(p8, gzipSync(JSON.stringify({ ...f8, startHash: carryHash(null) })));
+    const days = ["2024-03-07", "2024-03-08", "2024-03-09", "2024-03-10", "2024-03-11", "2024-03-12"].map((d) => readDay(b.dataDir, "NQ", d) as DayFile);
+    expect(flowCurrent(readFlowDay(b.dataDir, "NQ", "2024-03-08"), days[1], null, NQ_SCHEDULE)).toBe(true);
+    const listed = flowSummary(b.dataDir, "NQ", days, NQ_SCHEDULE).days;
+    expect(listed).not.toContain("2024-03-07");
+    expect(listed).not.toContain("2024-03-08");
+    // The days after them that do not continue a session from a day with L1 are still listed.
+    expect(listed).toContain("2024-03-12");
+    // A day whose predecessor is not a day of the store (the first day of a store: nothing to carry) is listed.
+    expect(flowSummary(b.dataDir, "NQ", days.slice(1, 2), NQ_SCHEDULE).days).toEqual(["2024-03-08"]);
+  });
+
+  it("a flow file of the current format without the vap column has no per-price data: poc and stacked are null, the rest is served", async () => {
+    const b = await builtStore();
+    const f = readFlowDay(b.dataDir, "NQ", "2024-03-07") as FlowDay;
+    const { vap: _vap, ...columns } = f.minutes;
+    writeFileSync(flowDayPath(b.dataDir, "NQ", "2024-03-07"), gzipSync(JSON.stringify({ ...f, minutes: columns })));
+    const store = new DerivedStore(b.dataDir);
+    const rec = store.flowRecords("NQ", "H24", Z("2024-03-07T14:30:00Z"), Z("2024-03-07T14:30:00Z"), Z("2024-03-07T15:00:00Z"))!.byMinute.get(Z("2024-03-07T14:30:00Z"))!;
+    expect(rec.complete).toBe(true);
+    expect(rec.vap).toBeUndefined();
+    const bar = flowBars(new Map([[rec.t, rec]]), [{ t: "2024-03-07T14:30:00.000Z" }], 1, [], 10, { now: Z("2024-03-07T15:00:00Z"), tick: 0.25 }).bars[0].flow;
+    expect(bar).toMatchObject({ complete: true, bv: 2, sv: 1, poc: null, stackedBuy: null, stackedSell: null, rthCvd: 1 });
+  });
+
+  it("the decoded flow days held are bounded, least recently used out (not first in), and an evicted day reads back the same", async () => {
+    const b = await builtStore();
+    const store = new DerivedStore(b.dataDir, null, null, 2);
+    expect(FLOW_DAYS_CACHED).toBeGreaterThanOrEqual(32);
+    const at = (d: string) => Z(`${d}T14:30:00Z`);
+    const read = (d: string) => store.flowRecords("NQ", d >= "2024-03-11" ? "M24" : "H24", at(d), at(d), at(d) + 10 * MIN)!.byMinute.get(at(d));
+    const held = () => store.flowDayKeys().sort();
+    const first = read("2024-03-07");
+    read("2024-03-08");
+    expect(held()).toEqual(["NQ.2024-03-07", "NQ.2024-03-08"]);
+    // 03-07 is read again: it is now the most recently used, 03-08 the oldest. A FIFO would drop 03-07 next.
+    expect(read("2024-03-07")).toEqual(first);
+    read("2024-03-12");
+    expect(held()).toEqual(["NQ.2024-03-07", "NQ.2024-03-12"]);
+    for (const d of ["2024-03-08", "2024-03-12", "2024-03-07", "2024-03-12", "2024-03-11", "2024-03-08"]) {
+      read(d);
+      expect(store.flowDaysHeld()).toBeLessThanOrEqual(2);
+    }
+    // An evicted day reads back the same.
+    expect(read("2024-03-07")).toEqual(first);
+    // The default bound is the documented constant.
+    const many = new DerivedStore(b.dataDir);
+    for (const d of ["2024-03-07", "2024-03-08", "2024-03-12"]) many.flowRecords("NQ", "H24", at(d), at(d), at(d) + MIN);
+    expect(many.flowDaysHeld()).toBeLessThanOrEqual(FLOW_DAYS_CACHED);
   });
 
   it("a manifest whose flow is of another format serves no flow", async () => {

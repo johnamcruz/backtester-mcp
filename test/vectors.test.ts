@@ -20,11 +20,12 @@ import { VECTOR_SCHEMA, expectedResults, runVector, type Vector } from "./flowve
  */
 
 const DIR = join(import.meta.dirname, "vectors", "projectx");
-export const PROJECTX_COMMIT = "1e2e03cf7f7427d798317cbd9e5448fb64452e70";
+export const PROJECTX_COMMIT = "483cd03c7081698e1f2920a8719dc72ae4bdb67a";
 const SHA256: Record<string, string> = {
-  "bars-and-session.json": "58047a0274d4f376fbb3339f84db3361bc9b7958664c95f64414d28a5a902288",
+  "bars-and-session.json": "60dfa621dd08bebad163afebfb49575a5747feefd42ff33e84e4d3eacaee8b38",
   "book-fields.json": "87b8d5a225ba406a867b6fa405b0e0700cdd9d32bdca1a31a2a8d3049a1b135e",
   "completeness.json": "c72edf1eabb9f92dd629f0deeb82e14f4ebc20d67582de2e2731d800f2212455",
+  "rth-reads.json": "025cd7531847f966d567f00b2352aec5bdf6557f1d8d1882b130a9e29417c100",
   "trade-fields.json": "90f4521bf55447946694e64dbf6d4fa46b8009a430dab0daad1fe9ac12da98d8",
 };
 
@@ -111,7 +112,7 @@ const setAt = (o: any, path: Array<string | number>, v: unknown) => {
 };
 
 describe("projectx-mcp's golden order-flow vectors", () => {
-  it("are the four documented scenarios, byte for byte the pinned copies", () => {
+  it("are the five documented scenarios, byte for byte the pinned copies", () => {
     expect(files).toEqual(Object.keys(SHA256).sort());
     for (const f of files) {
       expect(sha(raw(f)), f).toBe(SHA256[f]);
@@ -138,6 +139,13 @@ describe("projectx-mcp's golden order-flow vectors", () => {
           setAt(want, e.path, e.history);
         }
         expect(got, `${f} call ${i} (${s.call.tool})`).toEqual(want);
+        // toEqual ignores key order: a bar's flow and windows must list their keys in the vector's (live's) order.
+        if (s.call.tool === "get_bars") {
+          (want as any).bars.forEach((b: any, k: number) => {
+            expect(Object.keys((got as any).bars[k].flow), `${f} call ${i} bar ${k} flow keys`).toEqual(Object.keys(b.flow));
+            for (const n of Object.keys(b.flow.windows)) expect(Object.keys((got as any).bars[k].flow.windows[n])).toEqual(Object.keys(b.flow.windows[n]));
+          });
+        }
         compares++;
       });
       expect(compares).toBeGreaterThan(0);
@@ -149,7 +157,7 @@ describe("projectx-mcp's golden order-flow vectors", () => {
   it("the expected results of every served call are compared (none skipped by accident)", () => {
     const served = files.flatMap((f) => load(f).steps.filter((s) => "call" in s && !NOT_SERVED.has(s.call.tool)));
     const count = (tool: string) => served.filter((s) => "call" in s && s.call.tool === tool).length;
-    expect([count("get_order_flow"), count("get_footprint"), count("get_bars"), served.length]).toEqual([9, 1, 3, 13]);
+    expect([count("get_order_flow"), count("get_footprint"), count("get_bars"), served.length]).toEqual([11, 1, 8, 20]);
     expect(files.every((f) => expectedResults(load(f)).every((e) => e !== undefined))).toBe(true);
   });
 

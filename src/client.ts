@@ -1,11 +1,12 @@
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { aggregate, BarStore, MINUTE, type AggUnit, type BarSeries, type OutBar } from "./bars.js";
-import { addDays, etDate, parseMonthCode, tradingDayStartEt, type EtDate } from "./calendar.js";
+import { addDays, etDate, etDayBounds, parseMonthCode, tradingDayStartEt, type EtDate } from "./calendar.js";
 import { readNow } from "./clock.js";
 import type { Config, MarketFill } from "./config.js";
 import { ORDER_TYPES } from "./enums.js";
-import { COMPLETE, flowBars, flowRange, flowSourceContract, plainFlow, spanMinutes, type BarWithFlow } from "./flowtools.js";
+import { FLOW_TICK } from "./flowstore.js";
+import { COMPLETE, flowBars, flowRange, flowSourceContract, plainFlow, sessionReadFrom, spanMinutes, type BarWithFlow } from "./flowtools.js";
 import {
   STATUS,
   arrivalFillPrice,
@@ -1085,15 +1086,21 @@ export class ReplayExchange {
       }
       const range = flowRange(bars, minutes, windows);
       if (!range) return plain("No bar has a usable time.");
-      const rec = this.run.flowRecords(STORE_ROOT, c.expiry, range.from, range.to, cutoff);
+      // cvd and rthCvd sum from the session start (17:00 CT): read the minutes back to the earliest session a bar in reach needs.
+      const sessionFrom = sessionReadFrom(bars, minutes, cutoff);
+      const rec = this.run.flowRecords(STORE_ROOT, c.expiry, sessionFrom === null ? range.from : Math.min(range.from, sessionFrom), range.to, cutoff);
       if (!rec) return plain("The derived store has no order flow: build it with build-store (it builds the flow unless --no-flow).");
+      // The note lists the bars' own range, not the earlier days only the session sums read.
+      const missing = rec.missingDays.filter((d) => etDayBounds(d).end > range.from);
+      const flowed = flowBars(rec.byMinute, bars, minutes, windows, largePrint, { now: cutoff, tick: FLOW_TICK });
       return {
-        bars: flowBars(rec.byMinute, bars, minutes, windows, largePrint),
+        bars: flowed.bars,
         orderFlow: {
           ...info,
           recorded: "off (replay: order flow is computed from the local order-book history)",
           // Live's shape exactly (projectx-mcp flowtools.ts#withFlow): no coverage field; what history adds is in the note.
-          note: rec.missingDays.length ? `${COMPLETE} Trading days in the range without order flow in the store: ${rec.missingDays.join(", ")}.` : COMPLETE,
+          note: missing.length ? `${COMPLETE} Trading days in the range without order flow in the store: ${missing.join(", ")}.` : COMPLETE,
+          ...(flowed.sessionNote ? { sessionNote: flowed.sessionNote } : {}),
         },
       };
     });

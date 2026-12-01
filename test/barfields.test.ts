@@ -14,13 +14,13 @@ import { Z, builtStore } from "./storefixture.js";
  * vectors/config/bar-fields.json at PX_BAR_FIELDS_COMMIT, byte for byte (pinned by its sha256 below, so it is checked in
  * every run with no other checkout); its own folder keeps vectors.test.ts's list of the four flow vectors unchanged.
  * The rules below are the trading harness's broker interface rules for barFields (scripts/lib/broker/interface.js
- * barFieldProblems), ported, plus the harness's print limits (a meaning of at most 250 characters, at most 6 entries:
+ * barFieldProblems), ported, plus the harness's print limit on a meaning (250 characters; the entry limit is 10 here, as live's, above the harness's brokerFieldsShown 6:
  * config/runner.json brokerFieldChars, brokerFieldsShown); with FTH_HARNESS_DIR set, the harness's own code checks them too.
  * With PROJECTX_MCP_DIR set, bars-parity.test.ts compares barFields with live's own function.
  */
-export const PX_BAR_FIELDS_COMMIT = "3018c58100e2b5cef74c5f51cd1cea067f718715"; // on projectx-mcp main (PR #9, merged as 80bef16)
+export const PX_BAR_FIELDS_COMMIT = "483cd03c7081698e1f2920a8719dc72ae4bdb67a"; // on projectx-mcp main (PR #11, merged as 483cd03)
 const VECTOR = join(import.meta.dirname, "vectors", "projectx-config", "bar-fields.json");
-const VECTOR_SHA256 = "7710c465a4ada1668fc5e58f948cff88c97c4f1a8c81eccbf0a01d92fae0cab6";
+const VECTOR_SHA256 = "13299aaf0767fcb0f21902dd43d4c95934fa199f7755fdf420014cee4931890b";
 const VECTOR_SCHEMA = "projectx-bar-fields-vector/1";
 
 const PATH = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*$/;
@@ -28,7 +28,7 @@ const DIGITS = /^[0-6]$/;
 // Copies of the harness's prompt settings (config/runner.json brokerFieldChars, brokerFieldsShown): they do not follow the
 // harness if it tightens them. The FTH_HARNESS_DIR run below (the harness's own barFieldDocsOf) is the real check.
 const MEANING_MAX = 250;
-const ENTRIES_MAX = 6;
+const ENTRIES_MAX = 10;
 function barFieldProblems(v: unknown): string[] {
   if (v === null || typeof v !== "object" || Array.isArray(v)) return ["barFields is not an object"];
   const out: string[] = [];
@@ -117,7 +117,7 @@ describe("barFields", () => {
       { "flow.x": { ...ok, digits: 7 } },
       { "flow.x": { ...ok, digits: 1.5 } },
       { "flow.x": null },
-      Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`f${i}`, ok])),
+      Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`f${i}`, ok])),
     ]) expect(barFieldProblems(bad), JSON.stringify(bad)).not.toEqual([]);
     expect(barFieldProblems({ "flow.x": { meaning: "x".repeat(250), per: "v", digits: 0 } })).toEqual([]);
   });
@@ -171,8 +171,10 @@ describe("get_server_config barFields", () => {
       const served = (await (await setup({ env: { BACKTESTER_FLOW_LARGE_PRINT: n } })).call("get_server_config")).data;
       expect(theirs(served.barFields), n).toEqual([]);
       const { docs, dropped } = barFieldDocsOf(served);
-      expect(dropped, n).toEqual([]);
-      expect(Object.keys(docs)).toEqual(Object.keys(served.barFields));
+      // Live now has 10 entries; the harness prints at most brokerFieldsShown (6, config/runner.json): the rest are dropped by
+      // that print limit alone (an open question for the harness), never for being invalid.
+      expect(dropped.every((d: string) => /over the \d+ fields printed/.test(d)), `${n}: ${JSON.stringify(dropped)}`).toBe(true);
+      expect(Object.keys(docs)).toEqual(Object.keys(served.barFields).slice(0, Object.keys(served.barFields).length - dropped.length));
     }
   });
 });
