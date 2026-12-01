@@ -38,6 +38,8 @@ describe("get_bars order flow", () => {
     expect(mnq.count).toBe(2);
     expect(mnq.bars[0].flow).toEqual({
       bv: 2, sv: 1, delta: 1, trades: 3, volume: 3, vwap: 18000.25, ofiTrade: 1 / 3, ofiQuote: 0, imbalance: expect.any(Number), largeBuy: 0, largeSell: 0, complete: true,
+      // 14:30Z is 08:30 CT: rthCvd counts from there; the session before it has no data in the fixture, so cvd is unknown. Prints 18000 (buy 1), 18001.5 (buy 1), 17999.25 (sell 1): all tie at 1, the one nearest the vwap 18000.25 is 18000; no run of imbalances.
+      cvd: null, rthCvd: 1, poc: 18000, stackedBuy: 0, stackedBuyLow: null, stackedBuyHigh: null, stackedSell: 0, stackedSellLow: null, stackedSellHigh: null,
       windows: { "2": { ofiTrade: null, delta: null }, "3": { ofiTrade: null, delta: null } },
     });
     expect(mnq.bars[1].flow).toMatchObject({ bv: 1, sv: 0, delta: 1, complete: true, windows: { "2": { ofiTrade: 0.5, delta: 2 }, "3": { ofiTrade: null, delta: null } } });

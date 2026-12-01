@@ -403,8 +403,10 @@ export function createServer(deps: Deps): McpServer {
         "Defaults: endTime=now (the replay clock), startTime chosen to cover `limit` bars. Max 20,000 bars. " +
         "Only bars closed by the replay clock (unless includePartialBar); built from 1-minute data, so units are minute, hour, day, week. " +
         "includeOrderFlow=true (default: this server's configuration, see get_server_config flow.barsOrderFlow) adds `flow` to each minute or hour bar: bv, sv, delta, trades, volume, vwap, ofiTrade, ofiQuote, imbalance, largeBuy, largeSell, complete, " +
+        "cvd (session cumulative delta from 17:00 CT through the bar's close), rthCvd (cumulative delta from 08:30 CT, the regular session open, through the bar's close; null for a bar ending at or before 08:30 or ending after 15:00 CT), " +
+        "poc (price with the most volume in the bar), stackedBuy/stackedSell (longest run of consecutive ticks flagged by the footprint's buy/sell imbalance rule at ratio 3; 0 = none; the higher run on a tie) with stackedBuyLow/High and stackedSellLow/High (that run's prices), " +
         "and `windows` (ofiTrade and delta over the last n bar spans for each n in flowWindows), summed from per-minute order flow of the local order-book history " +
-        "(aggressor sides inferred from the quote, then the tick rule; exchange times). Every value is null unless all the bar's minutes are complete. " +
+        "(aggressor sides inferred from the quote, then the tick rule; exchange times). Every value is null unless all the bar's minutes are complete (cvd and rthCvd also need every minute since their start). " +
         "MNQ bars carry NQ's flow (same contract month); other contracts and the CSV series carry none.",
       inputSchema: {
         contractId,

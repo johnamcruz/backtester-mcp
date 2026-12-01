@@ -17,7 +17,8 @@ const keys = (o: object) => Object.keys(o).sort();
 
 async function live(unit: string, bars: Array<{ t: string }>, windows: number[]) {
   const mod = await import(join(DIR as string, "src", "flowtools.ts"));
-  const feed = { ensure: async () => {}, records: () => [], coverage: () => ({}) };
+  // A known tick size (the replay's is always NQ's 0.25), so live adds no tickNote.
+  const feed = { ensure: async () => {}, records: () => [], coverage: () => ({}), cachedTick: () => 0.25, warmTick: () => {} };
   const deps = { config: { flowLargePrint: 10 }, flow: feed, now: () => Date.parse(bars.at(-1)?.t ?? "2024-03-07T15:00:00Z"), warn: () => {} };
   return (await mod.barsWithFlow(deps, "CON.F.US.MNQ.H24", bars, unit, 1, windows)) as { bars: Array<Record<string, any>>; orderFlow: object };
 }

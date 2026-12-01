@@ -88,6 +88,23 @@ describe("order flow of a store day", () => {
     expect(f.minutes.t.every((t) => globexRanges("2024-03-05").some(([a, b]) => t >= a && t < b))).toBe(true);
   });
 
+  it("stores each minute's volume at price (sided prints only) and flowRecords serves it, so a bar's poc and stacked fields can be read", () => {
+    const { l1, l2 } = tuesday();
+    const f = flowOf("2024-03-05", l1, l2);
+    expect(FLOW_FORMAT).toBe(4);
+    // T: a buy of 3 at the ask 18000.25 and a sell of 2 at the bid 18000: [price, bid-side (sell) volume, ask-side (buy) volume].
+    expect(f.minutes.vap[f.minutes.t.indexOf(T)].sort((a, b) => a[0] - b[0])).toEqual([[18000, 2, 0], [18000.25, 0, 3]]);
+    // T+1: the up-tick print inside the spread is a buy at 18000.5.
+    expect(f.minutes.vap[f.minutes.t.indexOf(T + MIN)]).toEqual([[18000.5, 0, 1]]);
+    // Per minute the sided sum is the minute's bv + sv (the bars' per-price availability check).
+    f.minutes.t.forEach((_, k) => expect(f.minutes.vap[k].reduce((v, [, b, a]) => v + b + a, 0)).toBe(f.minutes.bv[k] + f.minutes.sv[k]));
+    const { byMinute } = flowRecords(reader(f), summaryOf(f), NQ_SCHEDULE, "H24", T, T + MIN, T + 10 * MIN);
+    expect(byMinute.get(T)!.vap.sort((a, b) => a[0] - b[0])).toEqual([[18000, 2, 0], [18000.25, 0, 3]]);
+    // A minute at or after the clock is an empty incomplete record: no per-price volume leaks past it.
+    const cut = flowRecords(reader(f), summaryOf(f), NQ_SCHEDULE, "H24", T, T + MIN, T + MIN).byMinute;
+    expect(cut.get(T + MIN)).toMatchObject({ complete: false, vap: [], bv: 0 });
+  });
+
   it("a day without L2 has a null imbalance (ofiQuote still from L1)", () => {
     const { l1 } = tuesday();
     const f = flowOf("2024-03-05", l1, null);

@@ -27,7 +27,7 @@
  */
 import { FlowEngine } from "../src/flowengine.js";
 import { MINUTE_MS, cumulativeDeltas, footprintBar, minuteOf, newBucket, recordOf, rowOf, type MinuteRecord } from "../src/orderflow.js";
-import { flowBars, flowRange, flowSourceContract, spanMinutes } from "../src/flowtools.js";
+import { flowBars, flowRange, flowSourceContract, sessionReadFrom, spanMinutes } from "../src/flowtools.js";
 import { tradingDayStart } from "../src/risk.js";
 
 export const VECTOR_SCHEMA = "projectx-orderflow-vector/1";
@@ -137,6 +137,8 @@ interface Feed {
   events: Array<{ at: number; ev: Ev }>;
   intervals: Array<{ from: number; to: number | null }>;
   lastMsg: number | null;
+  /** Minutes (receive time) in which any hub message arrived: history's "L1 data in the minute" (flowstore.ts#flowRecords). */
+  msgMinutes: Set<number>;
   book: LiveBook;
 }
 
@@ -154,7 +156,7 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
   let restBars: Array<Record<string, unknown> & { t: string }> = [];
   const results: unknown[] = [];
   const subscribe = (id: string, at: number) => {
-    if (!feeds.has(id)) feeds.set(id, { events: [], intervals: [{ from: at, to: null }], lastMsg: null, book: new LiveBook() });
+    if (!feeds.has(id)) feeds.set(id, { events: [], intervals: [{ from: at, to: null }], lastMsg: null, msgMinutes: new Set(), book: new LiveBook() });
     return feeds.get(id) as Feed;
   };
   for (const step of v.steps) {
@@ -178,6 +180,7 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
       const f = feeds.get(step.contractId);
       if (!f) continue;
       f.lastMsg = at;
+      f.msgMinutes.add(minuteOf(at));
       if (step.hub === "quote") notes.quotesNotConverted++;
       else if (step.hub === "trade") {
         for (const raw of asList(step.payload)) {
@@ -222,7 +225,7 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
       else engine.advance(ev.t);
     }
     engine.advance(now * 1000);
-    const covered = (m: number) => m + MINUTE_MS <= now && f.intervals.some((iv) => iv.from < m && (iv.to === null || iv.to >= m + MINUTE_MS));
+    const covered = (m: number) => m + MINUTE_MS <= now && f.msgMinutes.has(m) && f.intervals.some((iv) => iv.from < m && (iv.to === null || iv.to >= m + MINUTE_MS));
     const out = new Map<number, MinuteRecord>();
     for (let m = Math.max(minuteOf(from), minuteOf(f.intervals[0].from)); m <= to; m += MINUTE_MS) out.set(m, recordOf(engine.buckets.get(m) ?? newBucket(m), covered(m)));
     return out;
@@ -276,13 +279,16 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
       const windows = [...new Set<number>(a.flowWindows ?? [])].sort((x, y) => x - y);
       const minutes = spanMinutes(a.unit, a.unitNumber) as number;
       const range = flowRange(bars, minutes, windows) as { from: number; to: number };
-      const byMinute = records(source, range.from, range.to, now);
+      // cvd and rthCvd sum from the session start: read back to the earliest session a bar in reach needs (flowtools.ts#sessionReadFrom).
+      const sessionFrom = sessionReadFrom(bars, minutes, now);
+      const byMinute = records(source, sessionFrom === null ? range.from : Math.min(range.from, sessionFrom), range.to, now);
+      const flowed = flowBars(byMinute, bars, minutes, windows, largeDefault, { now, tick: v.tickSize });
       return {
         contractId: a.contractId,
         barSize: `${a.unitNumber} ${a.unit}`,
         count: bars.length,
-        bars: flowBars(byMinute, bars, minutes, windows, largeDefault),
-        orderFlow: { sourceContractId: source, largePrint: largeDefault, windows },
+        bars: flowed.bars,
+        orderFlow: { sourceContractId: source, largePrint: largeDefault, windows, ...(flowed.sessionNote ? { sessionNote: flowed.sessionNote } : {}) },
       };
     }
     // get_trades, get_market_depth, get_top_of_book: views of the live feed this server doesn't have.
