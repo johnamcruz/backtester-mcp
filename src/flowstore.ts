@@ -254,7 +254,11 @@ export function flowSummary(dataDir: string, root: string, days: DayFile[], sche
   for (const day of [...days].sort((a, b) => a.date.localeCompare(b.date))) {
     const f = readFlowDay(dataDir, root, day.date);
     const before = prev && prev.date === addDays(day.date, -1) ? prev : readFlowDay(dataDir, root, addDays(day.date, -1));
-    if (f && flowCurrent(f, day, before, schedule) && (!carryInto(day, before, schedule) || ok.includes(addDays(day.date, -1)))) ok.push(day.date);
+    // A day whose session continues from a day with L1 is listed only after that day is listed: a predecessor that is
+    // missing, stale or of another format (a partial rebuild after a FLOW_FORMAT bump) leaves the day built from no state.
+    const prevDate = addDays(day.date, -1);
+    const needsPrev = continuesFromPrevious(day, schedule) && days.some((d) => d.date === prevDate && d.l1);
+    if (f && flowCurrent(f, day, before, schedule) && (!needsPrev || ok.includes(prevDate))) ok.push(day.date);
     prev = f;
   }
   return { format: FLOW_FORMAT, tick: FLOW_TICK, levels: BOOK_LEVELS, l1Grouping: L1_STATE_GROUPING, days: ok };
@@ -311,7 +315,8 @@ export function flowRecords(
         maxPrint: m.maxPrint[k],
         sizes: m.sizes[k],
         // Volume at price (the footprint's), for the bars' poc and stacked imbalances.
-        vap: m.vap[k],
+        // A file without the column (never a current-format one) has no per-price data: poc and stacked are null.
+        vap: (m.vap?.[k] ?? undefined) as MinuteRecord["vap"],
         ofiQuote: m.ofiQuote[k],
         bookImbalance: m.imbalance[k],
         badTimestamps: 0,

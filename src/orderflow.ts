@@ -518,7 +518,7 @@ export function barReads(
   };
   const records = Array.from({ length: minutes }, (_, k) => byMinute.get(start + k * MINUTE_MS));
   const available = records.every((r) => {
-    if (!r) return false;
+    if (!r || !Array.isArray(r.vap)) return false;
     let sided = 0;
     for (const [, bid, ask] of r.vap) sided += bid + ask;
     return Math.abs(sided - (r.bv + r.sv)) < 1e-9;
