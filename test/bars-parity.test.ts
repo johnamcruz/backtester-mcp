@@ -14,6 +14,8 @@ import { Z, builtStore } from "./storefixture.js";
  */
 const DIR = process.env.PROJECTX_MCP_DIR;
 const keys = (o: object) => Object.keys(o).sort();
+/** Key order counts for a bar's flow and windows (what a reader prints and diffs): never sorted. */
+const ordered = (o: object) => Object.keys(o);
 
 async function live(unit: string, bars: Array<{ t: string }>, windows: number[]) {
   const mod = await import(join(DIR as string, "src", "flowtools.ts"));
@@ -40,11 +42,12 @@ describe.skipIf(!DIR)("get_bars shape against projectx-mcp", () => {
       const ref = await live(unit, mine.bars.map(({ flow: _f, ...bar }: any) => bar), [2]);
       expect(keys(mine), unit).toEqual([...liveBaseKeys(), ...keys(ref)].sort());
       expect(keys(mine.orderFlow), unit).toEqual(keys(ref.orderFlow));
+      expect(ordered(mine.orderFlow), unit).toEqual(ordered(ref.orderFlow));
       expect(mine.bars.length).toBeGreaterThan(0);
       for (let i = 0; i < mine.bars.length; i++) {
         expect(keys(mine.bars[i]), unit).toEqual(keys(ref.bars[i]));
-        expect(keys(mine.bars[i].flow), unit).toEqual(keys(ref.bars[i].flow));
-        expect(keys(mine.bars[i].flow.windows["2"]), unit).toEqual(keys(ref.bars[i].flow.windows["2"]));
+        expect(ordered(mine.bars[i].flow), unit).toEqual(ordered(ref.bars[i].flow));
+        expect(ordered(mine.bars[i].flow.windows["2"]), unit).toEqual(ordered(ref.bars[i].flow.windows["2"]));
       }
     }
   });

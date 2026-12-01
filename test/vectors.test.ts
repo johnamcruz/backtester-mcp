@@ -139,6 +139,13 @@ describe("projectx-mcp's golden order-flow vectors", () => {
           setAt(want, e.path, e.history);
         }
         expect(got, `${f} call ${i} (${s.call.tool})`).toEqual(want);
+        // toEqual ignores key order: a bar's flow and windows must list their keys in the vector's (live's) order.
+        if (s.call.tool === "get_bars") {
+          (want as any).bars.forEach((b: any, k: number) => {
+            expect(Object.keys((got as any).bars[k].flow), `${f} call ${i} bar ${k} flow keys`).toEqual(Object.keys(b.flow));
+            for (const n of Object.keys(b.flow.windows)) expect(Object.keys((got as any).bars[k].flow.windows[n])).toEqual(Object.keys(b.flow.windows[n]));
+          });
+        }
         compares++;
       });
       expect(compares).toBeGreaterThan(0);
