@@ -258,7 +258,9 @@ export function flowSummary(dataDir: string, root: string, days: DayFile[], sche
     // missing, stale or of another format (a partial rebuild after a FLOW_FORMAT bump) leaves the day built from no state.
     const prevDate = addDays(day.date, -1);
     const needsPrev = continuesFromPrevious(day, schedule) && days.some((d) => d.date === prevDate && d.l1);
-    if (f && flowCurrent(f, day, before, schedule) && (!needsPrev || ok.includes(prevDate))) ok.push(day.date);
+    // ...and also when the day was built from a carried state (the predecessor's file may remain after its day left the store).
+    const usesCarry = needsPrev || carryInto(day, before, schedule) !== null;
+    if (f && flowCurrent(f, day, before, schedule) && (!usesCarry || ok.includes(prevDate))) ok.push(day.date);
     prev = f;
   }
   return { format: FLOW_FORMAT, tick: FLOW_TICK, levels: BOOK_LEVELS, l1Grouping: L1_STATE_GROUPING, days: ok };

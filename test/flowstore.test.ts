@@ -305,6 +305,22 @@ describe("flow build in the store", () => {
     expect(flowSummary(b.dataDir, "NQ", days, NQ_SCHEDULE).days).toEqual(["2024-03-09"]);
   });
 
+  it("a day built from a carried state is not listed when its predecessor left the store's days (its flow file remains)", async () => {
+    const b = await builtStore();
+    const all = ["2024-03-07", "2024-03-08", "2024-03-09", "2024-03-10", "2024-03-11", "2024-03-12"].map((d) => readDay(b.dataDir, "NQ", d) as DayFile);
+    expect(flowSummary(b.dataDir, "NQ", all, NQ_SCHEDULE).days).toEqual(all.map((d) => d.date));
+    // 03-07 dropped (its source changed or is gone): 03-08 was built from its end state, so it is no longer known good.
+    const no07 = flowSummary(b.dataDir, "NQ", all.filter((d) => d.date !== "2024-03-07"), NQ_SCHEDULE).days;
+    expect(no07).not.toContain("2024-03-08");
+    expect(no07).toContain("2024-03-12");
+    // 03-11 dropped: 03-12 continues its session.
+    const no11 = flowSummary(b.dataDir, "NQ", all.filter((d) => d.date !== "2024-03-11"), NQ_SCHEDULE).days;
+    expect(no11).not.toContain("2024-03-12");
+    expect(no11).toContain("2024-03-08");
+    // The weekend and the roll stay as they were: 03-09, 03-10 and 03-11 start fresh (no carry), whatever happens around them.
+    expect(no07).toEqual(expect.arrayContaining(["2024-03-09", "2024-03-10", "2024-03-11"]));
+  });
+
   it("a day built with no start state after a predecessor of another format (a partial rebuild after a FLOW_FORMAT bump) is not listed", async () => {
     const b = await builtStore();
     const p7 = flowDayPath(b.dataDir, "NQ", "2024-03-07");
@@ -338,18 +354,25 @@ describe("flow build in the store", () => {
     expect(bar).toMatchObject({ complete: true, bv: 2, sv: 1, poc: null, stackedBuy: null, stackedSell: null, rthCvd: 1 });
   });
 
-  it("the decoded flow days held are bounded (least recently used out), and an evicted day reads back the same", async () => {
+  it("the decoded flow days held are bounded, least recently used out (not first in), and an evicted day reads back the same", async () => {
     const b = await builtStore();
     const store = new DerivedStore(b.dataDir, null, null, 2);
-    expect(FLOW_DAYS_CACHED).toBeGreaterThanOrEqual(8);
+    expect(FLOW_DAYS_CACHED).toBeGreaterThanOrEqual(32);
     const at = (d: string) => Z(`${d}T14:30:00Z`);
     const read = (d: string) => store.flowRecords("NQ", d >= "2024-03-11" ? "M24" : "H24", at(d), at(d), at(d) + 10 * MIN)!.byMinute.get(at(d));
+    const held = () => store.flowDayKeys().sort();
     const first = read("2024-03-07");
+    read("2024-03-08");
+    expect(held()).toEqual(["NQ.2024-03-07", "NQ.2024-03-08"]);
+    // 03-07 is read again: it is now the most recently used, 03-08 the oldest. A FIFO would drop 03-07 next.
+    expect(read("2024-03-07")).toEqual(first);
+    read("2024-03-12");
+    expect(held()).toEqual(["NQ.2024-03-07", "NQ.2024-03-12"]);
     for (const d of ["2024-03-08", "2024-03-12", "2024-03-07", "2024-03-12", "2024-03-11", "2024-03-08"]) {
       read(d);
       expect(store.flowDaysHeld()).toBeLessThanOrEqual(2);
     }
-    expect(store.flowDaysHeld()).toBe(2);
+    // An evicted day reads back the same.
     expect(read("2024-03-07")).toEqual(first);
     // The default bound is the documented constant.
     const many = new DerivedStore(b.dataDir);

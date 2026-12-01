@@ -29,11 +29,12 @@ import { scheduleOf, type RollSchedule, type RollTable } from "./rolltable.js";
 
 export const STORE_FORMAT = 2;
 /**
- * Flow day files kept decoded per DerivedStore (least recently used out first). A day is a few MB decoded (per-minute
- * columns with volume at price); a session read touches at most 5 ET days (4 sessions back plus the weekend) and a
- * bars call a few more, so 16 serve any call without re-reading while a long replay holds no more than 16 days.
+ * Flow day files kept decoded per DerivedStore (least recently used out first). A trading harness asks for about 21
+ * days of hour bars every cycle (30 ET days with weekends, plus the session read-back), so the bound covers at least 32
+ * ET days: below it every call re-decodes every day (447 hour bars: 93 -> 201 ms). A decoded day is about 3.5 MB of heap
+ * (per-minute columns with volume at price; measured on March 2024), so 48 days stay under ~170 MB however long a replay runs.
  */
-export const FLOW_DAYS_CACHED = 16;
+export const FLOW_DAYS_CACHED = 48;
 export const L1_COLUMNS = ["ts", "type", "price", "vol"];
 export const L2_COLUMNS = ["ts", "side", "price", "vol", "depth", "act"];
 
@@ -220,6 +221,11 @@ export class DerivedStore {
     /** How many decoded flow days to keep (least recently used out first). */
     private readonly flowDaysCached: number = FLOW_DAYS_CACHED,
   ) {}
+
+  /** The decoded flow days held, least recently used first ("root.date"). */
+  flowDayKeys(): string[] {
+    return [...this.flowDays.keys()];
+  }
 
   /** The number of decoded flow days held (a bound of `flowDaysCached`). */
   flowDaysHeld(): number {
