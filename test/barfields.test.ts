@@ -14,13 +14,13 @@ import { Z, builtStore } from "./storefixture.js";
  * vectors/config/bar-fields.json at PX_BAR_FIELDS_COMMIT, byte for byte (pinned by its sha256 below, so it is checked in
  * every run with no other checkout); its own folder keeps vectors.test.ts's list of the four flow vectors unchanged.
  * The rules below are the trading harness's broker interface rules for barFields (scripts/lib/broker/interface.js
- * barFieldProblems), ported, plus the harness's print limit on a meaning (250 characters; the entry limit is 10 here, as live's, above the harness's brokerFieldsShown 6:
+ * barFieldProblems), ported, plus the harness's print limit on a meaning (250 characters; the entry limit is 11 here, as live's, above the harness's brokerFieldsShown 6:
  * config/runner.json brokerFieldChars, brokerFieldsShown); with FTH_HARNESS_DIR set, the harness's own code checks them too.
  * With PROJECTX_MCP_DIR set, bars-parity.test.ts compares barFields with live's own function.
  */
-export const PX_BAR_FIELDS_COMMIT = "483cd03c7081698e1f2920a8719dc72ae4bdb67a"; // on projectx-mcp main (PR #11, merged as 483cd03)
+export const PX_BAR_FIELDS_COMMIT = "84f9f4a925ffff15111b14b23bf40ae8051aa1ba"; // on projectx-mcp main (PR #12, merged as 84f9f4a; PR #11 added the order-flow reads)
 const VECTOR = join(import.meta.dirname, "vectors", "projectx-config", "bar-fields.json");
-const VECTOR_SHA256 = "13299aaf0767fcb0f21902dd43d4c95934fa199f7755fdf420014cee4931890b";
+const VECTOR_SHA256 = "26f6b41540f066eec23265ac929d5d2e68fd3d8b811878530cc6e59a0b95c7d9";
 const VECTOR_SCHEMA = "projectx-bar-fields-vector/1";
 
 const PATH = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*$/;
@@ -28,7 +28,7 @@ const DIGITS = /^[0-6]$/;
 // Copies of the harness's prompt settings (config/runner.json brokerFieldChars, brokerFieldsShown): they do not follow the
 // harness if it tightens them. The FTH_HARNESS_DIR run below (the harness's own barFieldDocsOf) is the real check.
 const MEANING_MAX = 250;
-const ENTRIES_MAX = 10;
+const ENTRIES_MAX = 11;
 function barFieldProblems(v: unknown): string[] {
   if (v === null || typeof v !== "object" || Array.isArray(v)) return ["barFields is not an object"];
   const out: string[] = [];
@@ -117,9 +117,29 @@ describe("barFields", () => {
       { "flow.x": { ...ok, digits: 7 } },
       { "flow.x": { ...ok, digits: 1.5 } },
       { "flow.x": null },
-      Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`f${i}`, ok])),
+      Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`f${i}`, ok])),
     ]) expect(barFieldProblems(bad), JSON.stringify(bad)).not.toEqual([]);
     expect(barFieldProblems({ "flow.x": { meaning: "x".repeat(250), per: "v", digits: 0 } })).toEqual([]);
+  });
+});
+
+describe("barFields: the entries, their order, their lengths (live's pins)", () => {
+  const ORDER = ["flow.delta", "flow.cvd", "flow.rthCvd", "flow.stackedBuy", "flow.stackedSell", "flow.poc", "flow.ofiTrade", "flow.ofiQuote", "flow.largeBuy", "flow.largeSell", "flow.complete"];
+  it("are eleven, in live's order (flow.ofiQuote right after flow.ofiTrade, flow.complete last), with live's word lengths at threshold 10", () => {
+    expect(Object.keys(barFields(10))).toEqual(ORDER);
+    expect(Object.keys(publicConfig(loadConfig(base)).barFields)).toEqual(ORDER);
+    expect(Object.values(barFields(10)).map((e) => e.meaning.length)).toEqual([173, 237, 232, 204, 206, 182, 247, 236, 150, 151, 134]);
+    for (const c of load().cases) expect(Object.keys(c.barFields)).toEqual(ORDER);
+  });
+
+  it("describe flow.ofiQuote in live's words and never flow.imbalance or bookImbalance (the L2 book is not a verified reconstruction)", () => {
+    expect(barFields(10)["flow.ofiQuote"]).toEqual({
+      meaning: "Net change in best bid and ask queue sizes over this bar, in contracts: positive = more buy-side pressure at the inside quote, negative = more sell-side. Quotes, not trades. Null when the bar is incomplete or a minute had no valid book.",
+    });
+    for (const n of [10, 25]) {
+      expect(Object.keys(barFields(n)).filter((k) => /imbalance|bookImbalance/i.test(k))).toEqual([]);
+    }
+    expect(JSON.stringify(publicConfig(loadConfig(base)).barFields)).not.toMatch(/imbalance/i);
   });
 });
 
@@ -171,7 +191,7 @@ describe("get_server_config barFields", () => {
       const served = (await (await setup({ env: { BACKTESTER_FLOW_LARGE_PRINT: n } })).call("get_server_config")).data;
       expect(theirs(served.barFields), n).toEqual([]);
       const { docs, dropped } = barFieldDocsOf(served);
-      // Live now has 10 entries; the harness prints at most brokerFieldsShown (6, config/runner.json): the rest are dropped by
+      // Live now has 11 entries; the harness prints at most brokerFieldsShown (6, config/runner.json): the rest are dropped by
       // that print limit alone (an open question for the harness), never for being invalid.
       expect(dropped.every((d: string) => /over the \d+ fields printed/.test(d)), `${n}: ${JSON.stringify(dropped)}`).toBe(true);
       expect(Object.keys(docs)).toEqual(Object.keys(served.barFields).slice(0, Object.keys(served.barFields).length - dropped.length));
