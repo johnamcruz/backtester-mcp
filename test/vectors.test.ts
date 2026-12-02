@@ -20,7 +20,7 @@ import { VECTOR_SCHEMA, expectedResults, runVector, type Vector } from "./flowve
  */
 
 const DIR = join(import.meta.dirname, "vectors", "projectx");
-export const PROJECTX_COMMIT = "483cd03c7081698e1f2920a8719dc72ae4bdb67a";
+export const PROJECTX_COMMIT = "84f9f4a925ffff15111b14b23bf40ae8051aa1ba";
 const SHA256: Record<string, string> = {
   "bars-and-session.json": "60dfa621dd08bebad163afebfb49575a5747feefd42ff33e84e4d3eacaee8b38",
   "book-fields.json": "87b8d5a225ba406a867b6fa405b0e0700cdd9d32bdca1a31a2a8d3049a1b135e",
