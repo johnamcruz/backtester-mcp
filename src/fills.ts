@@ -44,6 +44,8 @@
 import { ORDER_TYPES } from "./enums.js";
 
 export const MINUTE = 60000;
+/** A tape print's mark: minute number x MARK_STRIDE + its index in the minute (settleTape refuses a minute of more prints). */
+export const MARK_STRIDE = 1e5;
 export const STATUS = { open: 1, filled: 2, cancelled: 3, rejected: 5 } as const;
 
 export type Side = 0 | 1; // 0 buy, 1 sell (interface enum)
@@ -104,7 +106,7 @@ export interface SimOrder {
   fillModel?: "through" | "queue";
   /** Under "queue", how its fill was timed: "trade" (at the print that filled it, from the tape) or "bar-close" (no tape). */
   fillStamp?: "trade" | "bar-close";
-  /** Under "queue" on the tape: the last print counted into queueTraded (the minute number since the epoch x 1e5 + its index in the minute: exact in a double). */
+  /** Under "queue" on the tape: the last print counted into queueTraded (the minute number since the epoch x MARK_STRIDE + its index in the minute: exact in a double). */
   queueMark?: number;
 }
 
@@ -268,7 +270,7 @@ export interface QueueModel {
    */
   printsIn?: (minute: number) => MinutePrints | null;
   /**
-   * The tape's settle cursor for the contract (client state): the mark (minute number x 1e5 + the print's index in its
+   * The tape's settle cursor for the contract (client state): the mark (minute number x MARK_STRIDE + the print's index in its
    * minute) of the last print already settled, and how to move it. A print is settled once, against the terms in force
    * at its time: a modify or cancel after it finds what it did.
    */
@@ -568,9 +570,12 @@ function tapeTrigger(o: SimOrder, price: number, size: number, aggressor: number
  * (queueMark). Trailing stops ratchet on the bar when the whole minute is settled (`bar` given), as closeBar.
  */
 export function settleTape(book: Book, minute: number, upTo: number, spec: FillSpec, ids: Ids, hooks: Hooks, last: boolean, q: QueueModel, p: MinutePrints, bar: BarOHLC | null = null): SimFill[] {
+  // A print's mark is minute x MARK_STRIDE + its index: more prints in a minute would collide with the next minute's marks
+  // (the cursor and queueMark would skip or recount prints), so such a minute is refused, never settled.
+  if (p.t.length > MARK_STRIDE) throw new Error(`the tape's minute at ${new Date(minute).toISOString()} has ${p.t.length} prints, more than ${MARK_STRIDE} prints: its print marks would collide`);
   const fills: SimFill[] = [];
   const order = (a: SimOrder, b: SimOrder) => Number(isStopType(b.type)) - Number(isStopType(a.type)) || a.id - b.id;
-  const base = (minute / MINUTE) * 1e5;
+  const base = (minute / MINUTE) * MARK_STRIDE;
   const done = q.cursor ? q.cursor.get() : -Infinity;
   let settled = done;
   for (let i = 0; i < p.t.length; i++) {

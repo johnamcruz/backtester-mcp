@@ -324,3 +324,18 @@ describe("fills on arrival (marketFill now)", () => {
     expect(s.status).toBe(STATUS.open);
   });
 });
+
+describe("the tape's print mark (minute x MARK_STRIDE + index) never collides", () => {
+  it("a minute of more prints than the stride is refused, never settled with marks that collide with the next minute's", async () => {
+    const { settleTape, MARK_STRIDE } = await import("../src/fills.js");
+    expect(MARK_STRIDE).toBe(1e5);
+    const minute = Date.parse("2024-03-07T14:32:00Z");
+    const prints = (n: number) => ({ t: new Float64Array(n).fill(minute + 1), price: new Float64Array(n).fill(18000), size: new Float64Array(n).fill(1), side: new Int8Array(n).fill(1) });
+    const book = { orders: [], position: { netPos: 0, avgPrice: 0 } } as any;
+    const spec = { tickSize: 0.25, tickValue: 0.5, slippageTicks: 0, feePerSide: 0 } as any;
+    const ids = { next: () => 1 } as any;
+    const q = { tickSize: 0.25, cursor: { get: () => -Infinity, set: () => {} } } as any;
+    expect(() => settleTape(book, minute, Infinity, spec, ids, {}, true, q, prints(MARK_STRIDE))).not.toThrow();
+    expect(() => settleTape(book, minute, Infinity, spec, ids, {}, true, q, prints(MARK_STRIDE + 1))).toThrow(/more than 100000 prints/);
+  });
+});
