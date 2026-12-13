@@ -123,6 +123,14 @@ describe("trade-time fills on the store's tape (fills.ts closeOnTape)", () => {
     const fills = closeBar(book([stop]), bar(100, 101, 99, 99.5), MNQ, ids(), {}, true, tape([[1000, 100, 1, 1], [2000, 100.75, 1, 1], [3000, 99.5, 1, -1]]));
     expect(fills.map((f) => [f.price, f.time])).toEqual([[101, T + 2000], [99.25, T + 3000]]);
   });
+  it("a trailing stop-entry trails the extreme print by print and fills when price turns its distance off it (the confirmation at tick level)", () => {
+    // A buy trailing stop 1 point (4 ticks) above the market: the push makes 99.25, the trigger trails to 100.25, the turn
+    // to 100.25 fills it there plus a tick of slippage, stamped at that print.
+    const o = order({ type: 5, limitPrice: null, stopPrice: 101, trailDistance: 1 });
+    const fills = closeBar(book([o]), bar(100, 100.5, 99.25, 100.25), MNQ, ids(), {}, true, tape([[1000, 99.75, 1, -1], [2000, 99.25, 1, -1], [3000, 99.75, 1, 1], [4000, 100.25, 1, 1]]));
+    expect(fills).toMatchObject([{ orderId: 1, price: 100.5, time: T + 4000 }]);
+  });
+
   it("an order placed inside the minute reads only the prints at or after it", () => {
     const o = order({ queueAhead: 0, queueTraded: 0, placedAt: T + 30000, activeFrom: T + 30000 });
     expect(closeBar(book([o]), bar(100.25, 100.25, 100, 100), MNQ, ids(), {}, true, tape([[10000, 99.75, 1, -1], [40000, 100, 1, -1]]))).toMatchObject([{ time: T + 40000 }]);
