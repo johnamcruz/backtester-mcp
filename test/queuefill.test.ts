@@ -137,7 +137,8 @@ describe("queue ahead at placement (events.ts#queueAhead)", () => {
     expect(queueAhead(quote, [], 1, 100.25)).toBe(9);
     expect(queueAhead({ ...quote, ask: 100.5 }, [], 0, 100.25)).toBe(0);
     expect(queueAhead(quote, [d("bid", 99.5, 30), d("bid", 99.5, 41, 2), d("ask", 99.5, 7, 3)], 0, 99.5)).toBe(41);
-    expect(queueAhead(quote, [d("ask", 101, 25), d("ask", 101, 0, 2)], 1, 101)).toBe(0);
+    // A remove is never an empty queue (the level may only have left the depth the data keeps): unknown.
+    expect(queueAhead(quote, [d("ask", 101, 25), d("ask", 101, 0, 2)], 1, 101)).toBe(null);
   });
   it("unknown (null): no quote on the side, or no change at that price in the window", () => {
     expect(queueAhead(EMPTY_QUOTE, [], 0, 100)).toBe(null);
@@ -161,10 +162,11 @@ describe("queue ahead from the store's book (store.ts#queueAt)", () => {
     const { dataDir, source } = await builtStore();
     const s = new DerivedStore(dataDir, source);
     const t = Z("2024-03-07T14:31:30Z");
-    // At 14:31 the quote is bid 18001.75 (5), ask 18002 (4) (l1Minute); at 14:30 an L2 bid at 17999.5 was added, then removed.
+    // At 14:31 the quote is bid 18001.75 (5), ask 18002 (4) (l1Minute); at 14:30 an L2 bid at 17999.5 was added, then
+    // removed (unknown: a remove may be the level leaving the kept depth).
     expect(await s.queueAt("NQ", "2024-03-07", t, 0, 18001.75)).toBe(5);
     expect(await s.queueAt("NQ", "2024-03-07", t, 1, 18002)).toBe(4);
-    expect(await s.queueAt("NQ", "2024-03-07", t, 0, 17999.5)).toBe(0);
+    expect(await s.queueAt("NQ", "2024-03-07", t, 0, 17999.5)).toBe(null);
     expect(await s.queueAt("NQ", "2024-03-07", t, 0, 17990)).toBe(null);
     // Before the window had any quote (the session's first minute not reached): unknown.
     expect(await s.queueAt("NQ", "2024-03-07", Z("2024-03-07T14:20:00Z"), 0, 18000)).toBe(null);

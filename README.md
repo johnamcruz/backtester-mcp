@@ -257,7 +257,9 @@ entry, a reducing limit, a take-profit leg) that a bar reaches fills only when:
 - **the volume traded at its price exceeds the size resting ahead of it** (FIFO). The size ahead is read from the order
   book when the order is placed (or its limit modified: a new price joins the back of that price's queue): at the best
   bid (a buy) its size, inside the spread 0, behind it the size of the last L2 change at that price in the 5 minutes
-  before (`store.ts#queueAt`, `events.ts#queueAhead`). The volume at the price is the store's per-minute volume at price
+  before (`store.ts#queueAt`, `events.ts#queueAhead`). The data's book keeps about ten levels a side: a price deeper
+  than that (on 2024-01-23 RTH, every price 16 ticks or more under the bid), or one whose last change was a remove (it
+  may only have left the kept depth), has an unknown queue. A placement reads about 0.25 s of order-book rows. The volume at the price is the store's per-minute volume at price
   (`get_bars` flow's), on the order's side only (a buy rests on the bid: the sell-aggressor prints at its price trade
   the queue ahead of it; buy-aggressor prints there never do), counted over the minutes the order was live and reached
   (each minute once), from the minute it became live (no look-back, as every resting order).
