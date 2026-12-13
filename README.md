@@ -297,7 +297,23 @@ day without L1, another contract than the day's front) the minute settles on the
 close. The order shows which: `fillStamp` `trade` or `bar-close`; `get_server_config.fillStamp` is `trade` under
 `queue`. A store built before the tape existed needs `npm run build-store` over its months again (unchanged flow days
 are rebuilt once, for their tape); the rebuilt manifest differs, so a run started on the old store can't be resumed
-(start a new run).
+(start a new run). **A rebuild changes the manifest's hash** (the tape and its `tape.days` are part of the manifest
+every run pins): every run pinned to the store before the rebuild is refused on its next call with the reason, and
+its results can't be extended or replayed on the new store; start those runs again under a new `BACKTESTER_RUN_ID`.
+
+**Stops and server-placed legs on the tape.** Under `queue` on a day with the tape, stops (entries, stop-loss legs,
+trailing stops) trigger print by print: on the first print at or through the stop, filled at the worse of the stop and
+that print (a buy: `max(stop, print)`; a sell: `min`) plus slippage, stamped at the print. A bracket's stop leg is live
+from the print after the one that filled its entry (never on the entry's own print). A take-profit leg the server places
+inside a fill has no `queueAhead` (the book can't be read there), so it fills only on a print through its price by a
+tick, never on its queue. Trailing stops ratchet on the bar, at the minute's close, as without the tape (the harness
+trails its own stop with `modify_order`).
+
+**Limits.** Fills are all or nothing (no partial fills, above). Across contracts, a minute is settled contract by
+contract (each contract's prints in their own order), not print by print across them, so within one minute two
+contracts' fill stamps can be out of time order, and the account's daily loss sees one contract's fills of that minute
+before the other's; one contract's fills are always in order. A run trading one contract (the usual case) is not
+affected.
 
 An MNQ order reads NQ's book, prints and volume at the price (the store holds NQ only): the queue and the volume that
 trades it are in the same contract, a proxy for the micro's own. The order shows how it filled: `search_orders` adds
