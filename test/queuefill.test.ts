@@ -483,3 +483,41 @@ describe("review round 2: the clock's edges and a requeue, pinned", () => {
     }
   });
 });
+
+describe("a tape minute of more prints than MARK_STRIDE through the server: the bar rule, the run goes on", () => {
+  it("100001 prints in 14:32: a cancel inside the minute works, a resting limit fills by the bar rule at the close (bar-close), no throw", async () => {
+    const { builtStore, Z } = await import("./storefixture.js");
+    const { setup } = await import("./helpers.js");
+    const { vi } = await import("vitest");
+    const warn = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const quote = (at: number): Array<[number, number, number, number]> => [[at, 0, 18001.75, 5], [at + 1, 1, 18002, 4]];
+      const big = Z("2024-03-07T14:32:00Z");
+      // 100001 one-lot sells at 18001.5, a tick through a buy limit at 18001.75, spread over the minute.
+      const flood = Array.from({ length: 100001 }, (_, i) => [big + 2 + Math.floor((i * 57000) / 100001), 2, 18001.5, 1] as [number, number, number, number]);
+      const l1 = [...quote(Z("2024-03-07T14:30:00Z")), [Z("2024-03-07T14:30:05Z"), 2, 18002, 1], ...quote(Z("2024-03-07T14:31:00Z")), [Z("2024-03-07T14:31:05Z"), 2, 18002, 1], ...quote(big), ...flood, ...quote(Z("2024-03-07T14:33:00Z")), [Z("2024-03-07T14:33:05Z"), 2, 18002, 1]] as Array<[number, number, number, number]>;
+      const b = await builtStore({ "2024-03-07": { l1: l1.sort((x, y) => x[0] - y[0]) } }, ["202403", "202403"]);
+      const s = await setup({ dir: b.dir, now: Z("2024-03-07T14:31:30Z"), env: { BACKTESTER_FILL_MODEL: "queue" } });
+      const R = "setup:test fade, stop 20 ticks below, target 40 ticks, risk $10";
+      const buy = await s.call("place_order", { accountId: 1, contractId: "BT.MNQ.H24", side: "buy", type: "limit", limitPrice: 18001.75, size: 1, rationale: R });
+      const far = await s.call("place_order", { accountId: 1, contractId: "BT.MNQ.H24", side: "buy", type: "limit", limitPrice: 17950, size: 1, rationale: R });
+      expect([buy.data?.success, far.data?.success], buy.text + far.text).toEqual([true, true]);
+      const orders = async () => (await s.call("search_orders", { accountId: 1, startTimestamp: "2024-03-07T00:00:00Z" })).data;
+      // The clock inside the big minute: the call settles nothing of it (no throw), and a cancel works.
+      s.setNow(Z("2024-03-07T14:32:30Z"));
+      const c = await s.call("cancel_order", { accountId: 1, orderId: far.data.orderId });
+      expect(c.isError, c.text).toBeFalsy();
+      const mid = await orders();
+      expect(mid.find((o: any) => o.id === buy.data.orderId).status).toBe(1);
+      expect(mid.find((o: any) => o.id === far.data.orderId).status).toBe(3);
+      // At its close the minute settles by the bar rule: through by a tick; the bar opened at 18001.5, under the limit, so
+      // filled at that open (the bar rule's restingFillPrice), stamped at the close.
+      s.setNow(Z("2024-03-07T14:33:01Z"));
+      const o = (await orders()).find((x: any) => x.id === buy.data.orderId);
+      expect([o.status, o.filledPrice, o.fillModel, o.fillStamp, o.updateTimestamp]).toEqual([2, 18001.5, "through", "bar-close", "2024-03-07T14:33:00.000Z"]);
+      expect(warn.mock.calls.some((x) => /has 100001 prints.*bar rule/.test(String(x[0])))).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  }, 120000);
+});

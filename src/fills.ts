@@ -44,8 +44,26 @@
 import { ORDER_TYPES } from "./enums.js";
 
 export const MINUTE = 60000;
-/** A tape print's mark: minute number x MARK_STRIDE + its index in the minute (settleTape refuses a minute of more prints). */
+/**
+ * A tape print's mark: minute number x MARK_STRIDE + its index in the minute. A minute of more prints can't be marked
+ * without colliding with the next minute's marks: it settles by the bar rule instead (overStride).
+ */
 export const MARK_STRIDE = 1e5;
+
+const warnedMinutes = new Set<number>();
+/**
+ * Whether the minute's prints are more than MARK_STRIDE: then the minute settles by the bar rule (closeByBar: stamped at
+ * the bar's close, marked "bar-close"), never on its prints, and a warning is logged once per minute. Deterministic: the
+ * same minute always settles the same way; the run goes on, and cancels and flattens work as on any bar-rule minute.
+ */
+function overStride(minute: number, n: number): boolean {
+  if (n <= MARK_STRIDE) return false;
+  if (!warnedMinutes.has(minute)) {
+    warnedMinutes.add(minute);
+    process.stderr.write(`[backtester-fills] the tape's minute at ${new Date(minute).toISOString()} has ${n} prints, more than ${MARK_STRIDE} prints: its print marks would collide, so it settles by the bar rule (fillStamp bar-close)\n`);
+  }
+  return true;
+}
 export const STATUS = { open: 1, filled: 2, cancelled: 3, rejected: 5 } as const;
 
 export type Side = 0 | 1; // 0 buy, 1 sell (interface enum)
@@ -505,6 +523,11 @@ export function restingFillPrice(o: SimOrder, bar: BarOHLC, spec: FillSpec): num
 export function closeBar(book: Book, bar: BarOHLC, spec: FillSpec, ids: Ids, hooks: Hooks = {}, trail = true, queue: QueueModel | null = null): SimFill[] {
   const prints = queue?.printsIn ? queue.printsIn(bar.t) : null;
   if (queue && prints && prints.t.length) return settleTape(book, bar.t, Infinity, spec, ids, hooks, trail, queue, prints, bar);
+  return closeByBar(book, bar, spec, ids, hooks, trail, queue);
+}
+
+/** closeBar's bar rule (see closeBar): the minute's range, never its prints. */
+function closeByBar(book: Book, bar: BarOHLC, spec: FillSpec, ids: Ids, hooks: Hooks, trail: boolean, queue: QueueModel | null): SimFill[] {
   const end = bar.t + MINUTE;
   const fills: SimFill[] = [];
   // Under the queue model a reached limit also needs a trade through it or its queue traded (queueFills); stops as ever.
@@ -571,8 +594,9 @@ function tapeTrigger(o: SimOrder, price: number, size: number, aggressor: number
  */
 export function settleTape(book: Book, minute: number, upTo: number, spec: FillSpec, ids: Ids, hooks: Hooks, last: boolean, q: QueueModel, p: MinutePrints, bar: BarOHLC | null = null): SimFill[] {
   // A print's mark is minute x MARK_STRIDE + its index: more prints in a minute would collide with the next minute's marks
-  // (the cursor and queueMark would skip or recount prints), so such a minute is refused, never settled.
-  if (p.t.length > MARK_STRIDE) throw new Error(`the tape's minute at ${new Date(minute).toISOString()} has ${p.t.length} prints, more than ${MARK_STRIDE} prints: its print marks would collide`);
+  // (the cursor and queueMark would skip or recount prints), so such a minute settles by the bar rule at its close, and
+  // nothing settles before it (a clock inside it: the close does it all, so no queue volume is counted twice).
+  if (overStride(minute, p.t.length)) return bar ? closeByBar(book, bar, spec, ids, hooks, last, q) : [];
   const fills: SimFill[] = [];
   const order = (a: SimOrder, b: SimOrder) => Number(isStopType(b.type)) - Number(isStopType(a.type)) || a.id - b.id;
   const base = (minute / MINUTE) * MARK_STRIDE;

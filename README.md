@@ -293,8 +293,9 @@ the moment: searched in the moment's minute and then back over at most 5 earlier
 (`store.ts#LAST_PRINT_LOOKBACK_MINUTES`), so a moment on a minute boundary reads the minute before it; the minute's
 open only when no print is found there. The days with a tape are listed in the manifest
 (`tape.days`), and only those are read, so a run pinned to a manifest fills one way. Without a tape (not built, stale, a CSV series, a
-day without L1, another contract than the day's front) the minute settles on the bar's range as above, stamped at its
-close. The order shows which: `fillStamp` `trade` or `bar-close`; `get_server_config.fillStamp` is `trade` under
+day without L1, another contract than the day's front), or in a minute of more than 100000 prints (`MARK_STRIDE`:
+their print marks would collide with the next minute's; logged as a warning, the run goes on), the minute settles on the
+bar's range as above, stamped at its close, and nothing of it settles before its close. The order shows which: `fillStamp` `trade` or `bar-close`; `get_server_config.fillStamp` is `trade` under
 `queue`. A store built before the tape existed needs `npm run build-store` over its months again (unchanged flow days
 are rebuilt once, for their tape); the rebuilt manifest differs, so a run started on the old store can't be resumed
 (start a new run). **A rebuild changes the manifest's hash** (the tape and its `tape.days` are part of the manifest
