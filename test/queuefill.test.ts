@@ -227,3 +227,71 @@ describe("a resting limit through the server under each fill model", () => {
     expect(r.text).toMatch(/fillModel touch vs queue.*BACKTESTER_FILL_MODEL=queue/);
   });
 });
+
+describe("the tape settled to the clock on every call (no print is skipped or seen at the wrong terms)", () => {
+  const S = (iso: string) => Date.parse(iso);
+  const q = (t: number, bid: number): Array<[number, number, number, number]> => [[t, 0, bid, 5], [t + 1, 1, bid + 0.25, 5]];
+  const tr = (iso: string, price: number, size = 1): [number, number, number, number] => [S(iso), 2, price, size];
+  async function world(trades: Array<[number, number, number, number]>, now: string) {
+    const { builtStore } = await import("./storefixture.js");
+    const { setup } = await import("./helpers.js");
+    const l1 = [...q(S("2024-03-07T14:30:00Z"), 18001.75), tr("2024-03-07T14:30:05Z", 18002), ...q(S("2024-03-07T14:31:00Z"), 18001.75), tr("2024-03-07T14:31:05Z", 18002), ...trades, tr("2024-03-07T14:34:05Z", 18002)];
+    const b = await builtStore({ "2024-03-07": { l1: l1.sort((x, y) => x[0] - y[0]) } }, ["202403", "202403"]);
+    const s = await setup({ dir: b.dir, now: S(now), env: { BACKTESTER_FILL_MODEL: "queue" } });
+    const orders = async () => (await s.call("search_orders", { accountId: 1, startTimestamp: "2024-03-07T00:00:00Z" })).data;
+    return { s, orders };
+  }
+  const R = "setup:test break, stop 20 ticks below, target 40 ticks, risk $10";
+
+  it("a stop hit at :10 and modified at :30: the modify finds it filled at :10 at its old price", async () => {
+    const { s, orders } = await world([tr("2024-03-07T14:32:10Z", 18003.25), tr("2024-03-07T14:32:50Z", 18001)], "2024-03-07T14:31:30Z");
+    const placed = await s.call("place_order", { accountId: 1, contractId: "BT.MNQ.H24", side: "buy", type: "stop", stopPrice: 18003, size: 1, rationale: R });
+    expect(placed.data, placed.text).toMatchObject({ success: true });
+    s.setNow(S("2024-03-07T14:32:30Z"));
+    const mod = await s.call("modify_order", { accountId: 1, orderId: placed.data.orderId, stopPrice: 18010 });
+    expect(mod.text).toMatch(/No working order|not found|filled/i);
+    const o = (await orders()).find((x: any) => x.id === placed.data.orderId);
+    expect([o.status, o.filledPrice, o.stopPrice, o.updateTimestamp, o.fillStamp]).toEqual([2, 18003.5, 18003, "2024-03-07T14:32:10.000Z", "trade"]);
+  });
+
+  it("the same with a cancel: the cancel finds it filled", async () => {
+    const { s, orders } = await world([tr("2024-03-07T14:32:10Z", 18003.25)], "2024-03-07T14:31:30Z");
+    const placed = await s.call("place_order", { accountId: 1, contractId: "BT.MNQ.H24", side: "buy", type: "stop", stopPrice: 18003, size: 1, rationale: R });
+    s.setNow(S("2024-03-07T14:32:30Z"));
+    const c = await s.call("cancel_order", { accountId: 1, orderId: placed.data.orderId });
+    expect(c.isError || /not|filled/i.test(c.text)).toBe(true);
+    expect((await orders()).find((x: any) => x.id === placed.data.orderId).status).toBe(2);
+  });
+
+  it("a modify with no earlier hit: the prints before it never fill at the new terms, the ones after it do", async () => {
+    const { s, orders } = await world([tr("2024-03-07T14:32:10Z", 18005), tr("2024-03-07T14:32:20Z", 18004.25), tr("2024-03-07T14:32:40Z", 18004.5)], "2024-03-07T14:31:30Z");
+    const placed = await s.call("place_order", { accountId: 1, contractId: "BT.MNQ.H24", side: "buy", type: "stop", stopPrice: 18010, size: 1, rationale: R });
+    s.setNow(S("2024-03-07T14:32:30Z"));
+    expect((await s.call("modify_order", { accountId: 1, orderId: placed.data.orderId, stopPrice: 18004 })).data).toMatchObject({ success: true });
+    s.setNow(S("2024-03-07T14:33:01Z"));
+    const o = (await orders()).find((x: any) => x.id === placed.data.orderId);
+    expect([o.status, o.filledPrice, o.updateTimestamp]).toEqual([2, 18004.75, "2024-03-07T14:32:40.000Z"]);
+  });
+
+  it("a market order fills at the last print at or before the moment plus slippage, stamped at the moment", async () => {
+    const { s, orders } = await world([tr("2024-03-07T14:32:00Z", 18002), tr("2024-03-07T14:32:20Z", 18003), tr("2024-03-07T14:32:40Z", 18009)], "2024-03-07T14:32:30Z");
+    const placed = await s.call("place_order", { accountId: 1, contractId: "BT.MNQ.H24", side: "buy", type: "market", size: 1, rationale: R });
+    expect(placed.data, placed.text).toMatchObject({ success: true });
+    const o = (await orders()).find((x: any) => x.id === placed.data.orderId);
+    expect([o.status, o.filledPrice, o.fillStamp]).toEqual([2, 18003.25, "trade"]);
+  });
+
+  it("the manifest lists the tape days; a tape not listed is never read (a run pinned to a manifest fills one way)", async () => {
+    const { builtStore } = await import("./storefixture.js");
+    const { DerivedStore } = await import("../src/store.js");
+    const { writeFileSync, readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const b = await builtStore({ "2024-03-07": { l1: [...q(S("2024-03-07T14:30:00Z"), 18001.75), tr("2024-03-07T14:30:05Z", 18002)] } }, ["202403", "202403"]);
+    const mf = join(b.dataDir, "derived", "NQ", "manifest.json");
+    const m = JSON.parse(readFileSync(mf, "utf8"));
+    expect(m.tape.days).toEqual(["2024-03-07"]);
+    expect(new DerivedStore(b.dataDir, b.source).printsIn("NQ", "H24", S("2024-03-07T14:30:00Z"))?.t.length).toBe(1);
+    writeFileSync(mf, JSON.stringify({ ...m, tape: { ...m.tape, days: [] } }));
+    expect(new DerivedStore(b.dataDir, b.source).printsIn("NQ", "H24", S("2024-03-07T14:30:00Z"))).toBe(null);
+  });
+});

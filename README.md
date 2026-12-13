@@ -278,11 +278,18 @@ print (`fills.ts#closeOnTape`): a resting order live by a print (placed or modif
 the print after the fill that made it, so a stop-loss is never filled on its entry's own print) fills at the first print
 that reaches it, stamped at that print's time (ms): a limit at its price, through by a tick or on its queue, counted print
 by print with the prints into its side; a stop at its price, or the print's when that traded through it, less slippage.
-A modify makes the order live on its new terms from the modify on. Without a tape (not built, stale, a CSV series, a
+Every call settles the tape up to the replay clock first (the prints of the minute in progress so far are history, a
+per-contract cursor in the run's state keeps each print settled once): an order modified or cancelled at :30 finds what
+the prints before :30 did (a stop hit at :10 is filled at :10 at its old price; the modify answers that no working order
+is there), and the prints after :30 meet the new terms; the minute's close settles the rest. A market order (an entry,
+`close_position`, `partial_close_position`) fills at the last print at or before the moment plus slippage, stamped at
+the moment (the minute's open only before its first print). The days with a tape are listed in the manifest
+(`tape.days`), and only those are read, so a run pinned to a manifest fills one way. Without a tape (not built, stale, a CSV series, a
 day without L1, another contract than the day's front) the minute settles on the bar's range as above, stamped at its
 close. The order shows which: `fillStamp` `trade` or `bar-close`; `get_server_config.fillStamp` is `trade` under
 `queue`. A store built before the tape existed needs `npm run build-store` over its months again (unchanged flow days
-are rebuilt once, for their tape).
+are rebuilt once, for their tape); the rebuilt manifest differs, so a run started on the old store can't be resumed
+(start a new run).
 
 An MNQ order reads NQ's book, prints and volume at the price (the store holds NQ only): the queue and the volume that
 trades it are in the same contract, a proxy for the micro's own. The order shows how it filled: `search_orders` adds

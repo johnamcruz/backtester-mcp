@@ -32,6 +32,7 @@ import {
   type SimOrder,
   type SimPosition,
   type QueueModel,
+  settleTape,
 } from "./fills.js";
 import { roundTrips, type FillInfo, type RoundTrip } from "./metrics.js";
 import type { Trade } from "./performance.js";
@@ -214,6 +215,8 @@ interface State {
   trades: Trade[];
   /** The fill and account settings the run was created with; every process on the run must match them. */
   settings?: RunSettings;
+  /** BACKTESTER_FILL_MODEL "queue": per contract, the tape's last settled print (fills.ts QueueModel.cursor). */
+  tapeMarks?: Record<string, number>;
 }
 
 interface RunSettings {
@@ -758,7 +761,7 @@ export class ReplayExchange {
    * than it was); a CSV series or a
    * minute the store has no flow for gives none (a resting limit then fills only through its price). Null under "touch".
    */
-  private queueModel(c: ContractSpec, cutoff: number): QueueModel | null {
+  private queueModel(c: ContractSpec, cutoff: number, state: State | null = null, contractId: string | null = null): QueueModel | null {
     if (this.config.fillModel !== "queue") return null;
     const run = this.run;
     const code = c.expiry;
@@ -779,7 +782,8 @@ export class ReplayExchange {
     };
     // The minute's prints from the day's trade tape: the minute settles print by print (fills.ts#closeOnTape); none: the bar rule.
     const printsIn = (minute: number) => (run && code ? run.printsIn(c.dataRoot, code, minute) : null);
-    return { tickSize: c.tickSize, volumeAt, printsIn };
+    const cursor = state && contractId ? { get: () => state.tapeMarks?.[contractId] ?? -Infinity, set: (mark: number) => { (state.tapeMarks ??= {})[contractId] = mark; } } : undefined;
+    return { tickSize: c.tickSize, volumeAt, printsIn, cursor };
   }
 
   /**
@@ -807,7 +811,7 @@ export class ReplayExchange {
       const c = specOf(contractId);
       if (!c || !this.hasData(c)) return [];
       const s = this.data(c);
-      return [{ contractId, s, fs: this.spec(c), book: this.book(state, contractId), i: s.lowerBound(from - MINUTE + 1), q: this.queueModel(c, cutoff) }];
+      return [{ contractId, s, fs: this.spec(c), book: this.book(state, contractId), i: s.lowerBound(from - MINUTE + 1), q: this.queueModel(c, cutoff, state, contractId) }];
     });
     const ids = this.ids(state);
     const active = (k: (typeof curs)[number]) => k.i < k.s.length && k.s.t[k.i] <= cutoff && k.book.orders.some((o) => o.status === STATUS.open);
@@ -828,6 +832,14 @@ export class ReplayExchange {
       if (t > from) pass((k, h) => openBar(k.book, k.s.bar(k.i), k.fs, ids, h));
       if (t + MINUTE <= cutoff) pass((k, h, last) => closeBar(k.book, k.s.bar(k.i), k.fs, ids, h, last, k.q));
       for (const k of group) k.i++;
+    }
+    // The tape: the minute in progress at the cutoff is settled up to the clock (its prints so far are history), so an
+    // order modified or cancelled now finds what those prints did, as live. Its close settles the rest of the minute.
+    const partial = Math.floor(cutoff / MINUTE) * MINUTE;
+    const due = curs.filter((k) => k.q?.printsIn && partial < cutoff && partial + MINUTE > cutoff && k.book.orders.some((o) => o.status === STATUS.open));
+    const at = due.map((k) => ({ k, p: (k.q as QueueModel).printsIn?.(partial) ?? null })).filter((x) => x.p && x.p.t.length);
+    for (const last of [false, true]) {
+      for (const { k, p } of at) settleTape(k.book, partial, cutoff, k.fs, ids, { ...this.hooks(state, k.contractId), ...(last ? {} : { deferOpening: true }) }, last, k.q as QueueModel, p as NonNullable<typeof p>);
     }
     for (const k of curs) this.adopt(state, k.book, k.contractId);
   }
@@ -1280,7 +1292,10 @@ export class ReplayExchange {
     const book = this.book(state, contractId);
     const o = book.orders.find((x) => x.id === orderId && x.status === STATUS.open);
     if (!o) return;
-    const fill = fillOnArrival(book, o, s.o[index], now.getTime(), this.spec(c), this.ids(state), this.hooks(state, contractId));
+    // Queue model with the day's tape: the market at the moment is the last print at or before it, not the minute's open.
+    const last = this.config.fillModel === "queue" && this.run && c.expiry ? this.run.lastPrint(c.dataRoot, c.expiry, now.getTime(), s.t[index]) : null;
+    const fill = fillOnArrival(book, o, last ?? s.o[index], now.getTime(), this.spec(c), this.ids(state), this.hooks(state, contractId));
+    if (fill && last !== null) (o as StoredOrder).fillStamp = "trade";
     if (fill) (o as StoredOrder).arrival = true;
     this.adopt(state, book, contractId);
   }
@@ -1467,9 +1482,6 @@ export class ReplayExchange {
       if (req.limitPrice !== null) patch.limitPrice = req.limitPrice;
       // Queue model: a new price is a new place in a new queue (the old one's traded volume no longer counts).
       if (req.limitPrice !== null && req.limitPrice !== o.limitPrice && this.config.fillModel === "queue" && isLimitType(o.type)) Object.assign(patch, { queueAhead: req.queueAhead ?? null, queueTraded: 0, queueMinute: undefined, queueMark: undefined });
-      // Queue model: a modified resting order is live on its new terms from the modify on (the tape's prints after it; on
-      // the bar rule, from the next bar), never on the minute before it.
-      if (this.config.fillModel === "queue" && o.type !== ORDER_TYPES.market && (req.limitPrice !== null || req.stopPrice !== null || req.trailPrice !== null)) patch.activeFrom = now.getTime();
       if (req.stopPrice !== null) patch.stopPrice = req.stopPrice;
       if (req.trailPrice !== null) {
         const last = this.lastClose(this.data(c), now);

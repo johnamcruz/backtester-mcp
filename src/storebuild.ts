@@ -17,7 +17,7 @@ import {
 } from "./dayassign.js";
 import { EMPTY_QUOTE, keepRow, minuteBars, minuteIndex, normalizeL1, type QuoteState } from "./events.js";
 import { buildFlowDays, flowDayPath, flowSummary } from "./flowstore.js";
-import { tapePath } from "./tape.js";
+import { TAPE_FORMAT, readTape, tapePath } from "./tape.js";
 import { ParquetFile } from "./parquet.js";
 import { scheduleOf, type RollSchedule } from "./rolltable.js";
 import {
@@ -469,6 +469,8 @@ export function buildManifest(
   }
   gaps.minutes = missingRuns(expected, (t) => withRows.has(t));
   const flow = flowSummary(dataDir, root, days, schedule);
+  // The days with a current trade tape (the fill model "queue"'s trade-time fills read these only; hashed with the manifest).
+  const tapeDays = days.filter((d) => d.l1 && readTape(dataDir, root, d.date, { file: d.l1.file, rowGroup: d.l1.rowGroup, rows: d.l1.rows }) !== null).map((d) => d.date).sort();
   return {
     format: STORE_FORMAT,
     root,
@@ -482,6 +484,7 @@ export function buildManifest(
     assignment: assignmentOf(dataDir, root, source, months, stamp),
     contracts,
     ...(flow.days.length ? { flow } : {}),
+    ...(tapeDays.length ? { tape: { format: TAPE_FORMAT, days: tapeDays } } : {}),
   };
 }
 

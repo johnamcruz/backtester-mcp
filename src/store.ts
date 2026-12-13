@@ -110,6 +110,8 @@ export interface Manifest {
   contracts: Record<string, { first: string; last: string; bars: number; days: EtDate[] }>;
   /** The order flow built (flowstore.ts): its format and the days whose flow is current. Absent: none built. */
   flow?: FlowSummary;
+  /** The days with a current trade tape (tape.ts; BACKTESTER_FILL_MODEL "queue" fills at trade time on these only). */
+  tape?: { format: number; days: EtDate[] };
 }
 
 export const storeDir = (dataDir: string, root: string) => join(dataDir, "derived", root);
@@ -562,10 +564,25 @@ export class DerivedStore {
       this.tapes.set(root, held);
     }
     const { tape, contract } = held;
-    if (!tape || contract !== code) return null;
+    // Only the days the manifest lists (built with a current tape): a run pinned to the manifest fills the same way.
+    const listed = this.manifest(root)?.tape?.days ?? [];
+    if (!tape || contract !== code || !listed.includes(date)) return null;
     const a = firstAt(tape, minute);
     const b = firstAt(tape, minute + 60000);
     return { t: tape.t.subarray(a, b), price: tape.price.subarray(a, b), size: tape.size.subarray(a, b), side: tape.side.subarray(a, b) };
+  }
+
+  /**
+   * The last print of contract `code` at or before `t` (UTC ms) in the minute that opened at `minute` (the minute holding
+   * `t`; its open, the bar's, is the first print at or after the minute), from the tape: the market at that moment.
+   * Null without a tape (as printsIn) or before the minute's first print (the bar's open is then the price).
+   */
+  lastPrint(root: string, code: string, t: number, minute: number): number | null {
+    const p = this.printsIn(root, code, minute);
+    if (!p) return null;
+    let k = -1;
+    for (let i = 0; i < p.t.length && p.t[i] <= t; i++) k = i;
+    return k >= 0 ? p.price[k] : null;
   }
 
   /**
