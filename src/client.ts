@@ -1480,8 +1480,12 @@ export class ReplayExchange {
       const patch: Partial<SimOrder> = {};
       if (req.size !== null) patch.size = req.size;
       if (req.limitPrice !== null) patch.limitPrice = req.limitPrice;
-      // Queue model: a new price is a new place in a new queue (the old one's traded volume no longer counts).
-      if (req.limitPrice !== null && req.limitPrice !== o.limitPrice && this.config.fillModel === "queue" && isLimitType(o.type)) Object.assign(patch, { queueAhead: req.queueAhead ?? null, queueTraded: 0, queueMinute: undefined, queueMark: undefined });
+      // Queue model: a new price, or a bigger size, is a new place at the back of the queue (queueAhead read at the modify
+      // time; the old place's traded volume no longer counts), live from the modify: the bar rule counts from the next
+      // minute only (closeBar: activeFrom <= the bar's open), so the prints of the modify's own minute before it never
+      // count; on the tape, from the next print. A size cut keeps its place.
+      const requeue = (req.limitPrice !== null && req.limitPrice !== o.limitPrice) || (req.size !== null && req.size > o.size);
+      if (requeue && this.config.fillModel === "queue" && isLimitType(o.type)) Object.assign(patch, { queueAhead: req.queueAhead ?? null, queueTraded: 0, queueMinute: undefined, queueMark: undefined, activeFrom: now.getTime() });
       if (req.stopPrice !== null) patch.stopPrice = req.stopPrice;
       if (req.trailPrice !== null) {
         const last = this.lastClose(this.data(c), now);

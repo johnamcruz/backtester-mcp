@@ -257,7 +257,9 @@ entry, a reducing limit, a take-profit leg) that a bar reaches fills only when:
 - **the volume traded at its price covers the size resting ahead of it plus the order's own size** (FIFO:
   `queueTraded >= queueAhead + size`). All or nothing: an order fills whole, never in part; until its own size has
   traded too, only a trade through fills it (a size-3 buy with 5 ahead needs 8 sold into the bid, not 6). The size ahead is read from the order
-  book when the order is placed (or its limit modified: a new price joins the back of that price's queue): at the best
+  book when the order is placed (or modified to a new price or a bigger size: it joins the back of the queue at its price,
+  read at the modify time, and counts from the modify on, so on a day without the tape the bar rule counts from the next
+  minute, never the earlier prints of the modify's own minute; a size cut keeps its place): at the best
   bid (a buy) its size, inside the spread 0, behind it the size of the last L2 change at that price in the 5 minutes
   before (`store.ts#queueAt`, `events.ts#queueAhead`). The data's book keeps about ten levels a side: a price deeper
   than that (on 2024-01-23 RTH, every price 16 ticks or more under the bid), or one whose last change was a remove (it

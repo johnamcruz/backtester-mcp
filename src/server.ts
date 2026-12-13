@@ -628,8 +628,11 @@ export function createServer(deps: Deps): McpServer {
         const tick = specOf(o!.contractId as string)?.tickSize ?? null;
         snap = snapPrices(prices, side, tick, { stopLimit: o!.type === ORDER_TYPES.stop_limit, fields: ["limitPrice", "stopPrice"] });
       }
-      // BACKTESTER_FILL_MODEL "queue": a limit moved to a new price joins the back of that price's queue.
-      const queueAhead = snap.prices.limitPrice !== undefined && o && side ? await client.queueFor(o.contractId as string, SIDES[side], snap.prices.limitPrice ?? null) : null;
+      // BACKTESTER_FILL_MODEL "queue": a limit moved to a new price, or grown in size, joins the back of the queue at its
+      // price now (read at the modify time); a size cut keeps its place (client.ts#modify ignores the read then).
+      const grows = a.size !== undefined && o !== undefined && a.size > (o.size as number);
+      const queuePrice = snap.prices.limitPrice ?? (grows && typeof o?.limitPrice === "number" ? (o.limitPrice as number) : undefined);
+      const queueAhead = queuePrice !== undefined && o && side ? await client.queueFor(o.contractId as string, SIDES[side], queuePrice) : null;
       const res = client.modify({
         queueAhead,
         accountId: a.accountId,

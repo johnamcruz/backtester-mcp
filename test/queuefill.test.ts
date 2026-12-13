@@ -323,3 +323,60 @@ describe("a queue fill needs the order's own size traded too (all or nothing, no
     expect(short.status).toBe(STATUS.open);
   });
 });
+
+describe("a modify under the queue model (a size increase rejoins the queue; a price modify counts from the next minute)", () => {
+  const S = (iso: string) => Date.parse(iso);
+  const R = "setup:test fade, stop 20 ticks below, target 40 ticks, risk $10";
+  /** One minute at `iso`: the quote (bid 18001.75 of `bidSize`, ask 18002) and sell prints at the bid (`sells` of 1 lot). */
+  const minute = (iso: string, bidSize: number, sells: number) => {
+    const at = S(iso);
+    return [[at, 0, 18001.75, bidSize], [at + 1, 1, 18002, 4], ...Array.from({ length: sells }, (_, i) => [at + 1000 * (i + 1), 2, 18001.75, 1]), [at + 50000, 2, 18002, 1]] as Array<[number, number, number, number]>;
+  };
+  async function world(l1: Array<[number, number, number, number]>, now: string) {
+    const { builtStore } = await import("./storefixture.js");
+    const { setup } = await import("./helpers.js");
+    const { rmSync } = await import("node:fs");
+    const { tapePath } = await import("../src/tape.js");
+    const b = await builtStore({ "2024-03-07": { l1 } }, ["202403", "202403"]);
+    // A day without the tape: the bar rule (per-minute volume at price), stamped at the bar's close.
+    rmSync(tapePath(b.dataDir, "NQ", "2024-03-07"));
+    const s = await setup({ dir: b.dir, now: S(now), env: { BACKTESTER_FILL_MODEL: "queue", BACKTESTER_MAX_ORDER_SIZE: "5", BACKTESTER_MAX_POSITION_SIZE: "5" } });
+    const get = async (id: number) => (await s.call("search_orders", { accountId: 1, startTimestamp: "2024-03-07T00:00:00Z" })).data.find((o: any) => o.id === id);
+    return { s, get };
+  }
+
+  it("B3: a limit moved to a new price mid-minute never counts that minute's earlier prints (the bar rule, no tape)", async () => {
+    // Placed at 18000 (no book there: only through). At 14:32:30 moved to the bid 18001.75 (5 ahead); the 6 sells at the
+    // bid at 14:32:01-06 came before the move, and 14:33 never reaches the price: never filled.
+    const l1 = [...minute("2024-03-07T14:30:00Z", 5, 0), ...minute("2024-03-07T14:31:00Z", 5, 0), ...minute("2024-03-07T14:32:00Z", 5, 6),
+      [S("2024-03-07T14:33:00Z"), 0, 18002, 5], [S("2024-03-07T14:33:00Z") + 1, 1, 18002.25, 4], [S("2024-03-07T14:33:05Z"), 2, 18002.25, 1],
+      [S("2024-03-07T14:34:00Z"), 0, 18002, 5], [S("2024-03-07T14:34:00Z") + 1, 1, 18002.25, 4], [S("2024-03-07T14:34:05Z"), 2, 18002.25, 1]] as Array<[number, number, number, number]>;
+    const { s, get } = await world(l1, "2024-03-07T14:31:30Z");
+    const placed = await s.call("place_order", { accountId: 1, contractId: "BT.MNQ.H24", side: "buy", type: "limit", limitPrice: 18000, size: 1, rationale: R });
+    expect(placed.data, placed.text).toMatchObject({ success: true });
+    s.setNow(S("2024-03-07T14:32:30Z"));
+    expect((await s.call("modify_order", { accountId: 1, orderId: placed.data.orderId, limitPrice: 18001.75 })).data).toMatchObject({ success: true });
+    expect((await get(placed.data.orderId)).queueAhead).toBe(5);
+    s.setNow(S("2024-03-07T14:34:30Z"));
+    expect((await get(placed.data.orderId)).status).toBe(1);
+  });
+
+  it("B2: a size increase re-reads the queue at the modify (to the back); a size cut keeps its place", async () => {
+    // 5 ahead at 14:31:30. 14:32 trades 5 at the bid (not filled: 5 < 5 + 1). At 14:33:00.5 the bid shows 9 and the size
+    // goes 1 -> 3: 9 ahead, the 5 traded no longer count, and 14:33's 4 sells (from the move's own minute) count
+    // nothing: still open at 14:34:30 (the old place would have filled: 5 + 4 >= 5 + 3).
+    const l1 = [...minute("2024-03-07T14:30:00Z", 5, 0), ...minute("2024-03-07T14:31:00Z", 5, 0), ...minute("2024-03-07T14:32:00Z", 5, 5), ...minute("2024-03-07T14:33:00Z", 9, 4), ...minute("2024-03-07T14:34:00Z", 9, 0)];
+    const { s, get } = await world(l1, "2024-03-07T14:31:30Z");
+    const placed = await s.call("place_order", { accountId: 1, contractId: "BT.MNQ.H24", side: "buy", type: "limit", limitPrice: 18001.75, size: 1, rationale: R });
+    expect((await get(placed.data.orderId)).queueAhead).toBe(5);
+    s.setNow(S("2024-03-07T14:33:00Z") + 500);
+    expect((await s.call("modify_order", { accountId: 1, orderId: placed.data.orderId, size: 3 })).data).toMatchObject({ success: true });
+    expect((await get(placed.data.orderId)).queueAhead).toBe(9);
+    s.setNow(S("2024-03-07T14:34:30Z"));
+    const o = await get(placed.data.orderId);
+    expect([o.status, o.size]).toEqual([1, 3]);
+    // A cut keeps its place (no re-read: the queue ahead and what traded stay).
+    expect((await s.call("modify_order", { accountId: 1, orderId: placed.data.orderId, size: 2 })).data).toMatchObject({ success: true });
+    expect((await get(placed.data.orderId)).queueAhead).toBe(9);
+  });
+});
