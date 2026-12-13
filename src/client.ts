@@ -777,7 +777,9 @@ export class ReplayExchange {
       // A buy rests on the bid: sellers hitting it trade its queue; a sell rests on the offer: buyers lifting it.
       return v ? (side === 0 ? v[0] : v[1]) : 0;
     };
-    return { tickSize: c.tickSize, volumeAt };
+    // The minute's prints from the day's trade tape: the minute settles print by print (fills.ts#closeOnTape); none: the bar rule.
+    const printsIn = (minute: number) => (run && code ? run.printsIn(c.dataRoot, code, minute) : null);
+    return { tickSize: c.tickSize, volumeAt, printsIn };
   }
 
   /**
@@ -934,6 +936,7 @@ export class ReplayExchange {
       // unknown, it fills only through its price), and how it filled: "through" (traded through by a tick) or "queue".
       ...(o.queueAhead !== undefined ? { queueAhead: o.queueAhead } : {}),
       ...(o.fillModel ? { fillModel: o.fillModel } : {}),
+      ...(o.fillStamp ? { fillStamp: o.fillStamp } : {}),
       // The interface's `bracket`, exactly as projectx-mcp sets it (its enums.ts bracketOf): a stop-type
       // (4) order carrying the platform's stop-leg tag (ending "-SL") is marked. Here that is a stop leg
       // (whose tag this server leaves null), or any stop whose own customTag ends "-SL", as live marks it.
@@ -1463,7 +1466,10 @@ export class ReplayExchange {
       if (req.size !== null) patch.size = req.size;
       if (req.limitPrice !== null) patch.limitPrice = req.limitPrice;
       // Queue model: a new price is a new place in a new queue (the old one's traded volume no longer counts).
-      if (req.limitPrice !== null && req.limitPrice !== o.limitPrice && this.config.fillModel === "queue" && isLimitType(o.type)) Object.assign(patch, { queueAhead: req.queueAhead ?? null, queueTraded: 0, queueMinute: undefined });
+      if (req.limitPrice !== null && req.limitPrice !== o.limitPrice && this.config.fillModel === "queue" && isLimitType(o.type)) Object.assign(patch, { queueAhead: req.queueAhead ?? null, queueTraded: 0, queueMinute: undefined, queueMark: undefined });
+      // Queue model: a modified resting order is live on its new terms from the modify on (the tape's prints after it; on
+      // the bar rule, from the next bar), never on the minute before it.
+      if (this.config.fillModel === "queue" && o.type !== ORDER_TYPES.market && (req.limitPrice !== null || req.stopPrice !== null || req.trailPrice !== null)) patch.activeFrom = now.getTime();
       if (req.stopPrice !== null) patch.stopPrice = req.stopPrice;
       if (req.trailPrice !== null) {
         const last = this.lastClose(this.data(c), now);

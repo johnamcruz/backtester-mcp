@@ -102,6 +102,10 @@ export interface SimOrder {
   queueMinute?: number;
   /** How a resting limit filled under "queue": "through" (traded through by a tick) or "queue" (the queue ahead was traded). */
   fillModel?: "through" | "queue";
+  /** Under "queue", how its fill was timed: "trade" (at the print that filled it, from the tape) or "bar-close" (no tape). */
+  fillStamp?: "trade" | "bar-close";
+  /** Under "queue" on the tape: the last print counted into queueTraded (the minute number since the epoch x 1e5 + its index in the minute: exact in a double). */
+  queueMark?: number;
 }
 
 export interface SimPosition {
@@ -258,6 +262,19 @@ export function limitFillPrice(bar: BarOHLC, side: Side, limit: number): number 
 export interface QueueModel {
   tickSize: number;
   volumeAt: (minute: number, price: number, side: Side) => number | null;
+  /**
+   * The minute's prints from the store's trade tape (tape.ts), in the data's order, or null when the store has none for
+   * the contract that day: then the minute settles on the bar's range (the bar rule, stamped at its close).
+   */
+  printsIn?: (minute: number) => MinutePrints | null;
+}
+
+/** One minute's prints: time (ms), price, size and the aggressor side (1 buy, -1 sell, 0 not inferred). */
+export interface MinutePrints {
+  t: ArrayLike<number>;
+  price: ArrayLike<number>;
+  size: ArrayLike<number>;
+  side: ArrayLike<number>;
 }
 
 /**
@@ -472,6 +489,8 @@ export function restingFillPrice(o: SimOrder, bar: BarOHLC, spec: FillSpec): num
  * per fill, in this order, against the position left by the fills before it.
  */
 export function closeBar(book: Book, bar: BarOHLC, spec: FillSpec, ids: Ids, hooks: Hooks = {}, trail = true, queue: QueueModel | null = null): SimFill[] {
+  const prints = queue?.printsIn ? queue.printsIn(bar.t) : null;
+  if (queue && prints && prints.t.length) return closeOnTape(book, bar, spec, ids, hooks, trail, queue, prints);
   const end = bar.t + MINUTE;
   const fills: SimFill[] = [];
   // Under the queue model a reached limit also needs a trade through it or its queue traded (queueFills); stops as ever.
@@ -484,6 +503,7 @@ export function closeBar(book: Book, bar: BarOHLC, spec: FillSpec, ids: Ids, hoo
     const { fill, legs, deferred } = fillOrder(book, o, restingFillPrice(o, bar, spec), end, spec, ids, hooks);
     if (deferred) break; // pass 1 stops at the first opening fill; pass 2 continues in order
     if (fill) fills.push(fill);
+    if (fill && queue) o.fillStamp = "bar-close";
     for (const leg of legs) {
       if (leg.role !== "sl" || !isStopType(leg.type) || leg.status !== STATUS.open || !triggers(leg, bar)) continue;
       const price = onTick((leg.stopPrice as number) + sideSign(leg.side) * spec.slippageTicks * spec.tickSize, spec.tickSize);
@@ -500,4 +520,62 @@ export function trailStep(o: SimOrder, bar: BarOHLC, tick: number, time: number)
   if (o.type !== ORDER_TYPES.trailing_stop || o.trailDistance === null || o.stopPrice === null) return;
   const next = o.side === 1 ? onTick(bar.h - o.trailDistance, tick) : onTick(bar.l + o.trailDistance, tick);
   if (o.side === 1 ? next > o.stopPrice : next < o.stopPrice) Object.assign(o, { stopPrice: next, updatedAt: time });
+}
+
+/** A print reaches a resting order: a stop on a print at or through it; a limit through it by a tick, or on its queue. */
+function tapeTrigger(o: SimOrder, price: number, size: number, aggressor: number, mark: number, q: QueueModel): "stop" | "through" | "queue" | null {
+  if (isStopType(o.type)) {
+    const stop = o.stopPrice as number;
+    return (o.side === 0 ? price >= stop : price <= stop) ? "stop" : null;
+  }
+  if (!isLimitType(o.type) || o.limitPrice === null) return null;
+  const limit = o.limitPrice;
+  const eps = q.tickSize / 4;
+  if (o.side === 0 ? price <= limit - q.tickSize + eps : price >= limit + q.tickSize - eps) return "through";
+  // A print at the price into the order's side (a buy rests on the bid: a seller hit it) trades the queue ahead of it.
+  const into = o.side === 0 ? aggressor === -1 : aggressor === 1;
+  if (!(Math.abs(price - limit) < eps && into)) return null;
+  if (o.queueMark === undefined || mark > o.queueMark) {
+    o.queueTraded = (o.queueTraded ?? 0) + size;
+    o.queueMark = mark;
+  }
+  // Filled at the print that traded past the queue: on a second settle of the minute (its count already made), at the
+  // same print again, never at an earlier one.
+  if (mark >= (o.queueMark as number) && typeof o.queueAhead === "number" && (o.queueTraded ?? 0) > o.queueAhead) return "queue";
+  return null;
+}
+
+/**
+ * The minute settled on the store's trade tape (BACKTESTER_FILL_MODEL "queue" with a tape for the day): print by print,
+ * in the data's order, every resting order live by then (placed or modified at or before the print; a bracket leg from
+ * the print after the fill that made it) fills at the first print that reaches it (tapeTrigger), stamped at that print's
+ * time: a stop at its price, or the print's when it traded through it (a gap), less slippage; a limit at its price.
+ * Orders at one print: stops first, then by id (as closeBar). Each print counts once into a queue, however often the
+ * minute is settled (the client's two passes: queueMark). Trailing stops ratchet on the bar afterwards, as closeBar.
+ */
+function closeOnTape(book: Book, bar: BarOHLC, spec: FillSpec, ids: Ids, hooks: Hooks, trail: boolean, q: QueueModel, p: MinutePrints): SimFill[] {
+  const fills: SimFill[] = [];
+  const end = bar.t + MINUTE;
+  const order = (a: SimOrder, b: SimOrder) => Number(isStopType(b.type)) - Number(isStopType(a.type)) || a.id - b.id;
+  for (let i = 0; i < p.t.length; i++) {
+    const t = p.t[i];
+    const live = book.orders.filter((o) => o.status === STATUS.open && o.type !== ORDER_TYPES.market && o.activeFrom <= t && (o.role === "order" || o.activeFrom < t)).sort(order);
+    for (const o of live) {
+      if (o.status !== STATUS.open) continue;
+      const how = tapeTrigger(o, p.price[i], p.size[i], p.side[i], (bar.t / MINUTE) * 1e5 + i, q);
+      if (!how) continue;
+      const price = how === "stop"
+        ? onTick((o.side === 0 ? Math.max(o.stopPrice as number, p.price[i]) : Math.min(o.stopPrice as number, p.price[i])) + sideSign(o.side) * spec.slippageTicks * spec.tickSize, spec.tickSize)
+        : (o.limitPrice as number);
+      const { fill, deferred } = fillOrder(book, o, price, t, spec, ids, hooks);
+      if (deferred) return fills; // pass 1 stops at the first opening fill; pass 2 settles the minute again
+      if (fill) {
+        fills.push(fill);
+        o.fillStamp = "trade";
+        if (how !== "stop") o.fillModel = how;
+      }
+    }
+  }
+  if (trail) for (const o of book.orders) if (o.status === STATUS.open && o.activeFrom <= bar.t) trailStep(o, bar, spec.tickSize, end);
+  return fills;
 }

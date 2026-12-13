@@ -6,6 +6,7 @@ import { addDays, etDate, etDayBounds, globexRanges, sessionsOf, weekday, type E
 import { EMPTY_L1, FlowEngine, BOOK_LEVELS, L1_STATE_GROUPING, type EngineCarry } from "./flowengine.js";
 import { L1_TYPE } from "./events.js";
 import { MINUTE_MS, newBucket, recordOf, type L1State, type MinuteRecord } from "./orderflow.js";
+import { TapeWriter, readTape, tapePath } from "./tape.js";
 import { ParquetFile } from "./parquet.js";
 import type { RollSchedule } from "./rolltable.js";
 import { L1_COLUMNS, L2_COLUMNS, storeDir, writeAtomic, type DayFile, type SourceRef } from "./store.js";
@@ -139,10 +140,12 @@ function seek(ts: Float64Array, ms: number, lo: number): number {
  * session at 00:00 ET) and ends with one (unless it runs on past 24:00 ET). L1
  * and L2 rows are merged by time, L1 first on ties.
  */
-export function computeFlowDay(day: DayFile, l1: Record<string, Float64Array> | null, l2: Record<string, Float64Array> | null, carry: EngineCarry | null): FlowDay {
+export function computeFlowDay(day: DayFile, l1: Record<string, Float64Array> | null, l2: Record<string, Float64Array> | null, carry: EngineCarry | null, tape: TapeWriter | null = null): FlowDay {
   const { start: dayStart, end: dayEnd } = etDayBounds(day.date);
   const book = !!l2 && !!day.l2?.kept;
-  const engine = new FlowEngine({ tick: FLOW_TICK, book, carry });
+  // The day's prints with their sides, for the queue fill model's trade-time fills (tape.ts); only the ET day's own.
+  const onPrint = tape ? (tUs: number, price: number, size: number, side: "buy" | "sell" | null) => { if (tUs / 1000 >= dayStart && tUs / 1000 < dayEnd) tape.print(tUs, price, size, side); } : undefined;
+  const engine = new FlowEngine({ tick: FLOW_TICK, book, carry, onPrint });
   let q: L1State = carry ? { ...carry.quote } : { ...EMPTY_L1 };
   let i = 0;
   let j = 0;
@@ -227,11 +230,13 @@ export async function buildFlowDays(o: {
   for (const day of [...o.days].sort((a, b) => a.date.localeCompare(b.date))) {
     const path = flowDayPath(o.dataDir, o.root, day.date);
     if (!day.l1) {
-      if (existsSync(path)) unlinkSync(path);
+      for (const f of [path, tapePath(o.dataDir, o.root, day.date)]) if (existsSync(f)) unlinkSync(f);
       continue;
     }
     const prev = readFlowDay(o.dataDir, o.root, addDays(day.date, -1));
-    if (flowCurrent(readFlowDay(o.dataDir, o.root, day.date), day, prev, o.schedule)) {
+    const tapeRef = { file: day.l1.file, rowGroup: day.l1.rowGroup, rows: day.l1.rows };
+    const hasTape = existsSync(tapePath(o.dataDir, o.root, day.date)) && readTape(o.dataDir, o.root, day.date, tapeRef) !== null;
+    if (flowCurrent(readFlowDay(o.dataDir, o.root, day.date), day, prev, o.schedule) && hasTape) {
       skipped.push(day.date);
       continue;
     }
@@ -239,10 +244,12 @@ export async function buildFlowDays(o: {
     const l1 = await (await open(day.l1.file)).read(day.l1.rowGroup, L1_COLUMNS);
     const l2 = day.l2 ? await (await open(day.l2.file)).read(day.l2.rowGroup, L2_COLUMNS) : null;
     rows += l1.ts.length + (l2?.ts.length ?? 0);
-    const flow = computeFlowDay(day, l1, l2, carryInto(day, prev, o.schedule));
+    const tape = new TapeWriter();
+    const flow = computeFlowDay(day, l1, l2, carryInto(day, prev, o.schedule), tape);
     writeAtomic(path, gzipSync(JSON.stringify(flow)));
+    writeAtomic(tapePath(o.dataDir, o.root, day.date), tape.encode(o.root, day.date, tapeRef));
     built.push(day.date);
-    o.log(`${day.date} flow: ${flow.minutes.t.length} minutes${flow.book ? "" : " (no L2: imbalance null)"}, ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+    o.log(`${day.date} flow: ${flow.minutes.t.length} minutes${flow.book ? "" : " (no L2: imbalance null)"}, tape ${tape.length} prints, ${((performance.now() - t0) / 1000).toFixed(1)} s`);
   }
   return { built, skipped, rows };
 }

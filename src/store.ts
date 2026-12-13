@@ -6,6 +6,7 @@ import { BarSeries, MINUTE } from "./bars.js";
 import { etDate, etDayBounds, sessionsOf, type EtDate } from "./calendar.js";
 import { EMPTY_QUOTE, normalizeL1, normalizeL2, queueAhead, type DepthEvent, type MinuteBars, type QuoteEvent, type QuoteState, type TradeEvent } from "./events.js";
 import { ParquetFile } from "./parquet.js";
+import { firstAt, readTape, type Tape } from "./tape.js";
 import { FLOW_FORMAT, flowRecords, readFlowDay, type FlowDay, type FlowSummary } from "./flowstore.js";
 import { quarantineHashOf, type Conflict, type MinuteRun, type Outside, type Quarantined } from "./dayassign.js";
 import type { MinuteRecord } from "./orderflow.js";
@@ -211,6 +212,8 @@ export class DerivedStore {
   private readonly series = new Map<string, BarSeries>();
   private readonly flowDays = new Map<string, FlowDay | null>();
   private readonly fallbacks = new Map<string, PriceFallback | null>();
+  /** One decoded trade tape per root (the day the fill loop is on): "root.date" -> the tape and the day's contract. */
+  private readonly tapes = new Map<string, { key: string; tape: Tape | null; contract: string | null }>();
 
   constructor(
     private readonly dataDir: string,
@@ -541,6 +544,28 @@ export class DerivedStore {
       out.depth = normalizeL2(cols, day.sessions).filter((e) => inRange(e.t));
     }
     return out;
+  }
+
+  /**
+   * The prints of contract month `code` of `root` in the minute opening at `minute` (UTC ms), from the day's trade tape
+   * (tape.ts), or null: no tape for that ET day (not built, stale, a day without L1), or the day's data is another
+   * contract (the tape is the front month's). One decoded day is held per root.
+   */
+  printsIn(root: string, code: string, minute: number): { t: Float64Array; price: Float64Array; size: Uint32Array; side: Int8Array } | null {
+    const date = etDate(minute);
+    const key = `${root}.${date}`;
+    let held = this.tapes.get(root);
+    if (!held || held.key !== key) {
+      const day = readDay(this.dataDir, root, date);
+      const tape = day && day.l1 ? readTape(this.dataDir, root, date, { file: day.l1.file, rowGroup: day.l1.rowGroup, rows: day.l1.rows }) : null;
+      held = { key, tape, contract: day ? day.contract : null };
+      this.tapes.set(root, held);
+    }
+    const { tape, contract } = held;
+    if (!tape || contract !== code) return null;
+    const a = firstAt(tape, minute);
+    const b = firstAt(tape, minute + 60000);
+    return { t: tape.t.subarray(a, b), price: tape.price.subarray(a, b), size: tape.size.subarray(a, b), side: tape.side.subarray(a, b) };
   }
 
   /**

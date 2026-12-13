@@ -90,6 +90,45 @@ describe("queue fills (BACKTESTER_FILL_MODEL queue)", () => {
   });
 });
 
+describe("trade-time fills on the store's tape (fills.ts closeOnTape)", () => {
+  /** Prints in the minute T: [ms after T, price, size, aggressor]. */
+  const tape = (rows: Array<[number, number, number, number]>, at = T): QueueModel => ({
+    tickSize: 0.25,
+    volumeAt: () => null,
+    printsIn: (m) => (m === at ? { t: rows.map((r) => at + r[0]), price: rows.map((r) => r[1]), size: rows.map((r) => r[2]), side: rows.map((r) => r[3]) } : null),
+  });
+  it("a buy limit with 5 ahead fills at the print that trades the 6th lot into the bid, stamped then; buyer prints never count", () => {
+    const o = order({ queueAhead: 5, queueTraded: 0 });
+    const q = tape([[1000, 100, 2, -1], [2000, 100, 9, 1], [3000, 100, 3, -1], [4000, 100.25, 1, 1], [5000, 100, 1, -1], [6000, 100, 1, -1]]);
+    const fills = closeBar(book([o]), bar(100.25, 100.25, 100, 100), MNQ, ids(), {}, true, q);
+    expect(fills).toMatchObject([{ orderId: 1, price: 100, time: T + 5000 }]);
+    expect([o.queueTraded, o.fillModel, o.fillStamp]).toEqual([6, "queue", "trade"]);
+  });
+  it("settled twice (the client's deferring first pass, then the second), it fills once, at the same print", () => {
+    const o = order({ queueAhead: 5, queueTraded: 0 });
+    const b = book([o]);
+    const q = tape([[1000, 100, 3, -1], [2000, 100, 3, -1], [3000, 100, 3, -1]]);
+    expect(closeBar(b, bar(100.25, 100.25, 100, 100), MNQ, ids(), { deferOpening: true }, false, q)).toEqual([]);
+    expect(o.status).toBe(STATUS.open);
+    expect(closeBar(b, bar(100.25, 100.25, 100, 100), MNQ, ids(), {}, true, q)).toMatchObject([{ orderId: 1, price: 100, time: T + 2000 }]);
+    expect(o.queueTraded).toBe(6);
+  });
+  it("a print a tick through fills at the limit; a stop fills at the first print at or through it less slippage; legs from the next print", () => {
+    const lim = order({ queueAhead: 1e6, queueTraded: 0 });
+    expect(closeBar(book([lim]), bar(100.25, 100.25, 99.75, 100), MNQ, ids(), {}, true, tape([[1000, 100, 5, -1], [7000, 99.75, 1, -1]]))).toMatchObject([{ price: 100, time: T + 7000 }]);
+    expect(lim.fillModel).toBe("through");
+    // A buy stop entry at 100.5 with a 5-tick stop loss: the print 100.75 (through the stop) fills it at 100.75 + 1 tick
+    // (101); its stop leg (99.75) waits for the next print, 99.5, through it: filled at that print less a tick (99.25).
+    const stop = order({ type: 4, limitPrice: null, stopPrice: 100.5, stopLossBracket: { ticks: 5, type: 4 } });
+    const fills = closeBar(book([stop]), bar(100, 101, 99, 99.5), MNQ, ids(), {}, true, tape([[1000, 100, 1, 1], [2000, 100.75, 1, 1], [3000, 99.5, 1, -1]]));
+    expect(fills.map((f) => [f.price, f.time])).toEqual([[101, T + 2000], [99.25, T + 3000]]);
+  });
+  it("an order placed inside the minute reads only the prints at or after it", () => {
+    const o = order({ queueAhead: 0, queueTraded: 0, placedAt: T + 30000, activeFrom: T + 30000 });
+    expect(closeBar(book([o]), bar(100.25, 100.25, 100, 100), MNQ, ids(), {}, true, tape([[10000, 99.75, 1, -1], [40000, 100, 1, -1]]))).toMatchObject([{ time: T + 40000 }]);
+  });
+});
+
 describe("queue ahead at placement (events.ts#queueAhead)", () => {
   const quote = { bid: 100, bidSize: 12, ask: 100.25, askSize: 9 };
   const d = (side: "bid" | "ask", price: number, size: number, t = 1): DepthEvent => ({ t, side, price, size, rawSize: size, act: size ? "update" : "remove", rank: 1 });
@@ -138,11 +177,12 @@ describe("a resting limit through the server under each fill model", () => {
   // 2024-03-07 (H24): the quote is bid 18001.75 (5) / ask 18002 (4) at 14:30 and 14:31; a buy limit at 18001.75 placed at
   // 14:31:30 has 5 ahead. 14:32 trades 3 at 18001.75 (the queue not yet traded), 14:33 three more (6 > 5): filled.
   const minuteAt = (at: number, prices: number[]) => [[at, 0, 18001.75, 5], [at + 1, 1, 18002, 4], ...prices.map((p, i) => [at + 1000 * (i + 1), 2, p, 1])] as Array<[number, number, number, number]>;
-  async function run(fillModel: "touch" | "queue") {
+  async function run(fillModel: "touch" | "queue", tweak: (dataDir: string) => void = () => {}) {
     const { builtStore, Z } = await import("./storefixture.js");
     const { setup } = await import("./helpers.js");
     const days = { "2024-03-07": { l1: [...minuteAt(Z("2024-03-07T14:30:00Z"), [18002]), ...minuteAt(Z("2024-03-07T14:31:00Z"), [18002]), ...minuteAt(Z("2024-03-07T14:32:00Z"), [18001.75, 18001.75, 18001.75]), ...minuteAt(Z("2024-03-07T14:33:00Z"), [18001.75, 18001.75, 18001.75]), ...minuteAt(Z("2024-03-07T14:34:00Z"), [18002])] } };
     const b = await builtStore(days, ["202403", "202403"]);
+    tweak(b.dataDir);
     const s = await setup({ dir: b.dir, now: Z("2024-03-07T14:31:30Z"), env: { BACKTESTER_FILL_MODEL: fillModel } });
     const placed = await s.call("place_order", { accountId: 1, contractId: "BT.MNQ.H24", side: "buy", type: "limit", limitPrice: 18001.75, size: 1, rationale: "setup:test fade, stop 20 ticks below, target 40 ticks, risk $10" });
     expect(placed.data, placed.text).toMatchObject({ success: true });
@@ -166,7 +206,17 @@ describe("a resting limit through the server under each fill model", () => {
     const first = await at("2024-03-07T14:33:01Z");
     expect([first.status, first.queueAhead, first.fillModel]).toEqual([1, 5, undefined]);
     const second = await at("2024-03-07T14:34:01Z");
-    expect([second.status, second.filledPrice, second.fillModel, second.updateTimestamp]).toEqual([2, 18001.75, "queue", "2024-03-07T14:34:00.000Z"]);
+    // On the store's trade tape: filled at the print that traded the 6th lot into its queue (14:33:03), stamped then.
+    expect([second.status, second.filledPrice, second.fillModel, second.fillStamp, second.updateTimestamp]).toEqual([2, 18001.75, "queue", "trade", "2024-03-07T14:33:03.000Z"]);
+  });
+
+  it("queue without the day's tape: the bar rule, stamped at the bar's close and marked so", async () => {
+    const { rmSync } = await import("node:fs");
+    const { tapePath } = await import("../src/tape.js");
+    const { at, s } = await run("queue", (dataDir) => rmSync(tapePath(dataDir, "NQ", "2024-03-07")));
+    void s;
+    const o = await at("2024-03-07T14:34:01Z");
+    expect([o.status, o.filledPrice, o.fillModel, o.fillStamp, o.updateTimestamp]).toEqual([2, 18001.75, "queue", "bar-close", "2024-03-07T14:34:00.000Z"]);
   });
 
   it("a run's fill model is pinned: a process set otherwise is refused", async () => {

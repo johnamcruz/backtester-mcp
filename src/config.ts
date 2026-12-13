@@ -291,6 +291,9 @@ export function publicConfig(c: Config) {
     feesPerSide: { micro: c.feesMicro, mini: c.feesMini },
     marketFill: c.marketFill,
     fillModel: c.fillModel,
+    // How fills of resting orders are timed: under "queue", at the print that filled them where the store has the day's
+    // trade tape (search_orders' fillStamp "trade"; else "bar-close", that order marked so); under "touch", at the bar's close.
+    fillStamp: c.fillModel === "queue" ? "trade" : "bar-close",
     store: c.useStore ? "on" : "off",
     flow: { largePrint: c.flowLargePrint, source: "history" as const, barsOrderFlow: c.barsOrderFlow, barsFlowWindows: c.barsFlowWindows },
     // live's words for get_bars' flow fields, with the large-print threshold in effect.

@@ -271,10 +271,22 @@ What it does not know is counted against the order, never for it:
   queue is traded no faster than it was;
 - a CSV series (no store) or a minute without flow counts no volume: only a trade through fills.
 
-An MNQ order reads NQ's book and NQ's volume at the price (the store holds NQ only): the queue and the volume that
-trades it are in the same contract, a proxy for the micro's own. Fills stay stamped at the close of the one-minute bar
-they happen in (the bar rule), and the order shows how it filled: `search_orders` adds `queueAhead` and, once filled,
-`fillModel` (`through` or `queue`). Stops, stop-loss legs and market orders keep their rules (slippage, gap opens). A
+**Trade-time fills (the tape).** `build-store` writes each day's trade tape beside its flow file
+(`derived/NQ/tape/<date>.bin.gz`, `src/tape.ts`): every print of the day in the data's order with the side the flow
+engine inferred for it. Under `queue`, a minute whose day has a current tape for the order's contract settles print by
+print (`fills.ts#closeOnTape`): a resting order live by a print (placed or modified at or before it; a bracket leg from
+the print after the fill that made it, so a stop-loss is never filled on its entry's own print) fills at the first print
+that reaches it, stamped at that print's time (ms): a limit at its price, through by a tick or on its queue, counted print
+by print with the prints into its side; a stop at its price, or the print's when that traded through it, less slippage.
+A modify makes the order live on its new terms from the modify on. Without a tape (not built, stale, a CSV series, a
+day without L1, another contract than the day's front) the minute settles on the bar's range as above, stamped at its
+close. The order shows which: `fillStamp` `trade` or `bar-close`; `get_server_config.fillStamp` is `trade` under
+`queue`. A store built before the tape existed needs `npm run build-store` over its months again (unchanged flow days
+are rebuilt once, for their tape).
+
+An MNQ order reads NQ's book, prints and volume at the price (the store holds NQ only): the queue and the volume that
+trades it are in the same contract, a proxy for the micro's own. The order shows how it filled: `search_orders` adds
+`queueAhead` and, once filled, `fillModel` (`through` or `queue`) and `fillStamp`. Stops, stop-loss legs and market orders keep their rules (slippage, gap opens). A
 run records its fill model when it is created and refuses a process set otherwise (a run created before the setting
 fills on a touch).
 
