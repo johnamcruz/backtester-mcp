@@ -1,0 +1,167 @@
+import { describe, expect, it } from "vitest";
+import { STATUS, closeBar, queueFills, type Book, type FillSpec, type Ids, type QueueModel, type SimOrder } from "../src/fills.js";
+import { EMPTY_QUOTE, queueAhead, type DepthEvent } from "../src/events.js";
+import { loadConfig } from "../src/config.js";
+
+// BACKTESTER_FILL_MODEL "queue" (README "Fills"): a resting limit fills on a trade through its price by a tick, or once
+// the volume traded at its price exceeds the size that rested ahead of it when placed. MNQ: tick 0.25.
+const MNQ: FillSpec = { tickSize: 0.25, tickValue: 0.5, feePerSide: 0.37, slippageTicks: 1 };
+const T = Date.parse("2024-03-05T15:00:00Z");
+const M = 60000;
+const bar = (o: number, h: number, l: number, c: number, t = T) => ({ t, o, h, l, c });
+const ids = (): Ids => {
+  let o = 100;
+  return { order: () => o++, position: () => 1 };
+};
+const order = (p: Partial<SimOrder>): SimOrder => ({
+  id: 1, side: 0, type: 1, size: 1, limitPrice: 100, stopPrice: null, trailDistance: null, status: STATUS.open,
+  placedAt: T, activeFrom: T, updatedAt: T, role: "order", parentId: null, stopLossBracket: null, takeProfitBracket: null,
+  fillVolume: 0, filledPrice: null, customTag: null, ...p,
+});
+const book = (orders: SimOrder[]): Book => ({ orders, position: { id: null, net: 0, averagePrice: 0, openedAt: null } });
+/** A queue model with `vol[minute]` traded at every price (null: no data for that minute). */
+const model = (vol: Record<number, number | null>): QueueModel => ({ tickSize: 0.25, volumeAt: (m) => (m in vol ? vol[m] : null) });
+
+describe("queue fills (BACKTESTER_FILL_MODEL queue)", () => {
+  it("a touch at the price with the queue untraded does not fill; touch fills it", () => {
+    const o = order({ queueAhead: 50, queueTraded: 0 });
+    expect(closeBar(book([o]), bar(100.5, 101, 100, 100.75), MNQ, ids(), {}, true, model({ [T]: 20 }))).toEqual([]);
+    expect([o.status, o.queueTraded, o.fillModel]).toEqual([STATUS.open, 20, undefined]);
+    // The same bar under the touch model (no queue model) fills at the limit.
+    const t = order({});
+    expect(closeBar(book([t]), bar(100.5, 101, 100, 100.75), MNQ, ids())).toMatchObject([{ orderId: 1, price: 100 }]);
+  });
+
+  it("the volume traded at the price, summed over the minutes it was reached, fills it once it exceeds the queue ahead", () => {
+    const o = order({ queueAhead: 50, queueTraded: 0 });
+    const b = book([o]);
+    expect(closeBar(b, bar(100.5, 101, 100, 100.75), MNQ, ids(), {}, true, model({ [T]: 30, [T + M]: 20, [T + 2 * M]: 1 }))).toEqual([]);
+    // 30 + 20 = 50: not more than the 50 ahead.
+    expect(closeBar(b, bar(100.25, 100.5, 100, 100.25, T + M), MNQ, ids(), {}, true, model({ [T]: 30, [T + M]: 20, [T + 2 * M]: 1 }))).toEqual([]);
+    // 51: filled at the limit, at the bar's close.
+    expect(closeBar(b, bar(100.25, 100.5, 100, 100.25, T + 2 * M), MNQ, ids(), {}, true, model({ [T]: 30, [T + M]: 20, [T + 2 * M]: 1 }))).toMatchObject([{ orderId: 1, price: 100, time: T + 3 * M }]);
+    expect([o.queueTraded, o.fillModel]).toEqual([51, "queue"]);
+  });
+
+  it("a trade through the price by a tick fills it whatever the queue (a buy: the low a tick under; a sell: the high a tick over)", () => {
+    const buy = order({ queueAhead: 1e6, queueTraded: 0 });
+    expect(closeBar(book([buy]), bar(100.5, 101, 99.75, 100), MNQ, ids(), {}, true, model({}))).toMatchObject([{ orderId: 1, price: 100 }]);
+    expect(buy.fillModel).toBe("through");
+    const sell = order({ side: 1, limitPrice: 100, queueAhead: 1e6, queueTraded: 0 });
+    expect(closeBar(book([sell]), bar(99.5, 100, 99, 99.75), MNQ, ids(), {}, true, model({}))).toEqual([]);
+    expect(closeBar(book([sell]), bar(99.5, 100.25, 99, 99.75, T + M), MNQ, ids(), {}, true, model({}))).toMatchObject([{ orderId: 1, price: 100 }]);
+  });
+
+  it("a minute settled twice (the client's two passes) counts its volume once", () => {
+    const o = order({ queueAhead: 5, queueTraded: 0 });
+    const q = model({ [T]: 3 });
+    expect(queueFills(o, bar(100.5, 101, 100, 100.5), q)).toBe(false);
+    expect(queueFills(o, bar(100.5, 101, 100, 100.5), q)).toBe(false);
+    expect(o.queueTraded).toBe(3);
+  });
+
+  it("an unknown queue (null, or a leg the server placed) fills only through; a minute without data counts nothing", () => {
+    const o = order({ queueAhead: null, queueTraded: 0 });
+    expect(queueFills(o, bar(100.5, 101, 100, 100.5), model({ [T]: 1e6 }))).toBe(false);
+    expect(o.queueTraded).toBe(1e6);
+    expect(queueFills(o, bar(100.5, 101, 99.75, 100.5), model({}))).toBe(true);
+    const leg = order({});
+    expect(queueFills(leg, bar(100.5, 101, 100, 100.5), model({ [T]: 1e6 }))).toBe(false);
+    const known = order({ queueAhead: 0, queueTraded: 0 });
+    expect(queueFills(known, bar(100.5, 101, 100, 100.5), model({ [T]: null }))).toBe(false);
+    expect(queueFills(known, bar(100.5, 101, 100, 100.5, T + M), model({ [T + M]: 1 }))).toBe(true);
+  });
+
+  it("stops keep their rule under the queue model (the stop less slippage)", () => {
+    const stop = order({ type: 4, side: 1, limitPrice: null, stopPrice: 99 });
+    expect(closeBar(book([stop]), bar(100, 100, 98.75, 99), MNQ, ids(), {}, true, model({}))).toMatchObject([{ orderId: 1, price: 98.75 }]);
+  });
+});
+
+describe("queue ahead at placement (events.ts#queueAhead)", () => {
+  const quote = { bid: 100, bidSize: 12, ask: 100.25, askSize: 9 };
+  const d = (side: "bid" | "ask", price: number, size: number, t = 1): DepthEvent => ({ t, side, price, size, rawSize: size, act: size ? "update" : "remove", rank: 1 });
+  it("at the touch: the quote's size; inside the spread: 0; behind it: the last L2 change at the price", () => {
+    expect(queueAhead(quote, [], 0, 100)).toBe(12);
+    expect(queueAhead(quote, [], 1, 100.25)).toBe(9);
+    expect(queueAhead({ ...quote, ask: 100.5 }, [], 0, 100.25)).toBe(0);
+    expect(queueAhead(quote, [d("bid", 99.5, 30), d("bid", 99.5, 41, 2), d("ask", 99.5, 7, 3)], 0, 99.5)).toBe(41);
+    expect(queueAhead(quote, [d("ask", 101, 25), d("ask", 101, 0, 2)], 1, 101)).toBe(0);
+  });
+  it("unknown (null): no quote on the side, or no change at that price in the window", () => {
+    expect(queueAhead(EMPTY_QUOTE, [], 0, 100)).toBe(null);
+    expect(queueAhead(quote, [d("bid", 99, 5)], 0, 98.75)).toBe(null);
+  });
+});
+
+describe("BACKTESTER_FILL_MODEL", () => {
+  const base = { BACKTESTER_DATA_DIR: "/data", BACKTESTER_NOW: "2024-03-05T15:00:00Z" };
+  it("touch by default, queue on request, anything else refused", () => {
+    expect(loadConfig(base).fillModel).toBe("touch");
+    expect(loadConfig({ ...base, BACKTESTER_FILL_MODEL: " Queue " }).fillModel).toBe("queue");
+    expect(() => loadConfig({ ...base, BACKTESTER_FILL_MODEL: "fifo" })).toThrow(/BACKTESTER_FILL_MODEL/);
+  });
+});
+
+describe("queue ahead from the store's book (store.ts#queueAt)", () => {
+  it("reads the quote and the L2 changes in the window before the order", async () => {
+    const { builtStore, Z } = await import("./storefixture.js");
+    const { DerivedStore } = await import("../src/store.js");
+    const { dataDir, source } = await builtStore();
+    const s = new DerivedStore(dataDir, source);
+    const t = Z("2024-03-07T14:31:30Z");
+    // At 14:31 the quote is bid 18001.75 (5), ask 18002 (4) (l1Minute); at 14:30 an L2 bid at 17999.5 was added, then removed.
+    expect(await s.queueAt("NQ", "2024-03-07", t, 0, 18001.75)).toBe(5);
+    expect(await s.queueAt("NQ", "2024-03-07", t, 1, 18002)).toBe(4);
+    expect(await s.queueAt("NQ", "2024-03-07", t, 0, 17999.5)).toBe(0);
+    expect(await s.queueAt("NQ", "2024-03-07", t, 0, 17990)).toBe(null);
+    // Before the window had any quote (the session's first minute not reached): unknown.
+    expect(await s.queueAt("NQ", "2024-03-07", Z("2024-03-07T14:20:00Z"), 0, 18000)).toBe(null);
+    // A day without order-book data: unknown.
+    expect(await s.queueAt("NQ", "2024-03-13", Z("2024-03-13T14:31:00Z"), 0, 18000)).toBe(null);
+  });
+});
+
+describe("a resting limit through the server under each fill model", () => {
+  // 2024-03-07 (H24): the quote is bid 18001.75 (5) / ask 18002 (4) at 14:30 and 14:31; a buy limit at 18001.75 placed at
+  // 14:31:30 has 5 ahead. 14:32 trades 3 at 18001.75 (the queue not yet traded), 14:33 three more (6 > 5): filled.
+  const minuteAt = (at: number, prices: number[]) => [[at, 0, 18001.75, 5], [at + 1, 1, 18002, 4], ...prices.map((p, i) => [at + 1000 * (i + 1), 2, p, 1])] as Array<[number, number, number, number]>;
+  async function run(fillModel: "touch" | "queue") {
+    const { builtStore, Z } = await import("./storefixture.js");
+    const { setup } = await import("./helpers.js");
+    const days = { "2024-03-07": { l1: [...minuteAt(Z("2024-03-07T14:30:00Z"), [18002]), ...minuteAt(Z("2024-03-07T14:31:00Z"), [18002]), ...minuteAt(Z("2024-03-07T14:32:00Z"), [18001.75, 18001.75, 18001.75]), ...minuteAt(Z("2024-03-07T14:33:00Z"), [18001.75, 18001.75, 18001.75]), ...minuteAt(Z("2024-03-07T14:34:00Z"), [18002])] } };
+    const b = await builtStore(days, ["202403", "202403"]);
+    const s = await setup({ dir: b.dir, now: Z("2024-03-07T14:31:30Z"), env: { BACKTESTER_FILL_MODEL: fillModel } });
+    const placed = await s.call("place_order", { accountId: 1, contractId: "BT.MNQ.H24", side: "buy", type: "limit", limitPrice: 18001.75, size: 1, rationale: "setup:test fade, stop 20 ticks below, target 40 ticks, risk $10" });
+    expect(placed.data, placed.text).toMatchObject({ success: true });
+    const orderId = placed.data.orderId;
+    const at = async (iso: string) => {
+      s.setNow(Z(iso));
+      return (await s.call("search_orders", { accountId: 1, startTimestamp: "2024-03-07T00:00:00Z" })).data.find((o: any) => o.id === orderId);
+    };
+    return { s, orderId, at };
+  }
+
+  it("touch: filled at the close of the first bar that reached the price", async () => {
+    const { at } = await run("touch");
+    const o = await at("2024-03-07T14:33:01Z");
+    expect([o.status, o.filledPrice, o.queueAhead, o.fillModel]).toEqual([2, 18001.75, undefined, undefined]);
+  });
+
+  it("queue: 5 ahead at placement; not filled while 3 traded at the price, filled once 6 had", async () => {
+    const { at, s } = await run("queue");
+    expect((await s.call("get_server_config", {})).data.fillModel).toBe("queue");
+    const first = await at("2024-03-07T14:33:01Z");
+    expect([first.status, first.queueAhead, first.fillModel]).toEqual([1, 5, undefined]);
+    const second = await at("2024-03-07T14:34:01Z");
+    expect([second.status, second.filledPrice, second.fillModel, second.updateTimestamp]).toEqual([2, 18001.75, "queue", "2024-03-07T14:34:00.000Z"]);
+  });
+
+  it("a run's fill model is pinned: a process set otherwise is refused", async () => {
+    const { s } = await run("queue");
+    const { setup } = await import("./helpers.js");
+    const other = await setup({ dir: s.dir, env: { BACKTESTER_FILL_MODEL: "touch" } });
+    const r = await other.call("list_open_orders", { accountId: 1 });
+    expect(r.text).toMatch(/fillModel touch vs queue.*BACKTESTER_FILL_MODEL=queue/);
+  });
+});

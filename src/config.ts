@@ -36,6 +36,13 @@ export interface Config {
    * the next bar starting at or after it (the rule before this setting existed). Pinned per run.
    */
   marketFill: MarketFill;
+  /**
+   * How resting limits fill (BACKTESTER_FILL_MODEL): "touch" (the default) when the bar reaches the price, as the
+   * harness's simulated broker; "queue" only when the bar trades through the price by a tick, or when the volume
+   * traded at the price since the order went live exceeds the size resting ahead of it when it was placed (FIFO;
+   * README "Fills"). Pinned per run.
+   */
+  fillModel: FillModel;
   accountId: number;
   accountName: string;
   tradingEnabled: boolean;
@@ -58,11 +65,21 @@ type Env = Record<string, string | undefined>;
 export const MARKET_FILLS = ["now", "next-bar"] as const;
 export type MarketFill = (typeof MARKET_FILLS)[number];
 
+export const FILL_MODELS = ["touch", "queue"] as const;
+export type FillModel = (typeof FILL_MODELS)[number];
+
 function marketFill(env: Env): MarketFill {
   const raw = env.BACKTESTER_MARKET_FILL?.trim().toLowerCase();
   if (!raw) return "now";
   if (!(MARKET_FILLS as readonly string[]).includes(raw)) throw new Error(`BACKTESTER_MARKET_FILL must be "now" or "next-bar", got "${env.BACKTESTER_MARKET_FILL}"`);
   return raw as MarketFill;
+}
+
+function fillModel(env: Env): FillModel {
+  const raw = env.BACKTESTER_FILL_MODEL?.trim().toLowerCase();
+  if (!raw) return "touch";
+  if (!(FILL_MODELS as readonly string[]).includes(raw)) throw new Error(`BACKTESTER_FILL_MODEL must be "touch" or "queue", got "${env.BACKTESTER_FILL_MODEL}"`);
+  return raw as FillModel;
 }
 
 function list(value: string | undefined): string[] {
@@ -178,6 +195,7 @@ export function loadConfig(env: Env = process.env): Config {
     feesMicro: num(env, "BACKTESTER_FEES_MICRO", 0.37),
     feesMini: num(env, "BACKTESTER_FEES_MINI", 1.4),
     marketFill: marketFill(env),
+    fillModel: fillModel(env),
     accountId,
     accountName: env.BACKTESTER_ACCOUNT_NAME?.trim() || `BACKTEST-${runId}`,
     tradingEnabled: env.BACKTESTER_TRADING_ENABLED?.trim().toLowerCase() === "true",
@@ -272,6 +290,7 @@ export function publicConfig(c: Config) {
     slippageTicks: c.slippageTicks,
     feesPerSide: { micro: c.feesMicro, mini: c.feesMini },
     marketFill: c.marketFill,
+    fillModel: c.fillModel,
     store: c.useStore ? "on" : "off",
     flow: { largePrint: c.flowLargePrint, source: "history" as const, barsOrderFlow: c.barsOrderFlow, barsFlowWindows: c.barsFlowWindows },
     // live's words for get_bars' flow fields, with the large-print threshold in effect.

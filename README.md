@@ -158,6 +158,7 @@ Every option is in [.env.example](.env.example). Settings come from the environm
 | `BACKTESTER_BALANCE_SCHEDULE` | unset | Replay only: a JSON file of `{ at, balance, dayPnl }` entries the replay driver appends (a practice day that starts from an account state part way through an attempt). From each entry's time the balance is its `balance` plus later fills, and today's realized P&L (the daily loss limit, the account snapshot) counts its `dayPnl`. Re-read on every call; a missing file is no schedule, a malformed one fails the account read. Never a live setting; not shown in `get_server_config` |
 | `BACKTESTER_SLIPPAGE_TICKS` | `1` | Ticks of slippage per market and stop fill |
 | `BACKTESTER_FEES_MICRO` / `BACKTESTER_FEES_MINI` | `0.37` / `1.40` | Fees per side per contract |
+| `BACKTESTER_FILL_MODEL` | `touch` | How resting limits fill (see [Queue fills](#queue-fills-backtester_fill_modelqueue)): `touch` when a bar reaches the price, as the harness's simulated broker; `queue` only on a trade through the price by a tick, or once the volume traded at the price exceeds the size that rested ahead of the order. Pinned per run |
 | `BACKTESTER_MARKET_FILL` | `now` | When market orders fill (see [Fills](#fills)): `now` at the replay moment they are placed, as live; `next-bar` at the next one-minute bar's open (the rule before this setting; runs created then keep it) |
 | `BACKTESTER_JOURNAL_PATH` | `<state dir>/journal.jsonl` | The journal (same JSONL format as projectx-mcp's; the harness's order gate reads it) |
 | `BACKTESTER_TRADING_ENABLED` | `false` | Order tools are refused unless `true` |
@@ -193,7 +194,7 @@ Orders are also refused (`OutsideTradingHours`) when the market is closed at the
 
 ### Runs, isolation and the lock
 
-All mutable state lives in the run's folder (`BACKTESTER_STATE_DIR`, by default `~/.backtester-mcp/runs/<BACKTESTER_RUN_ID>`): `state.json` and, unless `BACKTESTER_JOURNAL_PATH` says otherwise, `journal.jsonl`. Every process started with the same folder shares the run (the harness starts the server more than once: its gateway and its runner). Each call is one transaction: take the lock file (`state.json.lock`), read the clock and the state, sync, act, write atomically (write and rename), release. A lock older than 30 seconds is treated as left by a crashed process and removed; a caller gives up after 60 seconds. A run records its account and fill settings (account id, start balance, slippage, fees, the market fill rule) when it is created and refuses a process configured differently. A run created before the market fill rule was recorded filled market orders at the next bar's open, so it keeps `next-bar`: continue it with `BACKTESTER_MARKET_FILL=next-bar` (a process with the default `now` is refused with that hint), or start a new run. Give parallel replays different run ids or folders, and don't mix server builds from before and after the market fill rule on one run (an older build doesn't check the rule). To replay again from the start, use a new run id or delete the folder.
+All mutable state lives in the run's folder (`BACKTESTER_STATE_DIR`, by default `~/.backtester-mcp/runs/<BACKTESTER_RUN_ID>`): `state.json` and, unless `BACKTESTER_JOURNAL_PATH` says otherwise, `journal.jsonl`. Every process started with the same folder shares the run (the harness starts the server more than once: its gateway and its runner). Each call is one transaction: take the lock file (`state.json.lock`), read the clock and the state, sync, act, write atomically (write and rename), release. A lock older than 30 seconds is treated as left by a crashed process and removed; a caller gives up after 60 seconds. A run records its account and fill settings (account id, start balance, slippage, fees, the market fill rule, the fill model) when it is created and refuses a process configured differently. A run created before the market fill rule was recorded filled market orders at the next bar's open, so it keeps `next-bar`: continue it with `BACKTESTER_MARKET_FILL=next-bar` (a process with the default `now` is refused with that hint), or start a new run. Give parallel replays different run ids or folders, and don't mix server builds from before and after the market fill rule on one run (an older build doesn't check the rule). To replay again from the start, use a new run id or delete the folder.
 
 ## Guardrails the model cannot override
 
@@ -236,7 +237,7 @@ The fill engine (`src/fills.ts`) is ported from the harness's simulated broker, 
 | Market (entries, `close_position`, `partial_close_position`) | At once, at the replay moment it is placed, as a live market order fills within seconds: the open of the one-minute bar containing that moment (the price the minute in progress opened at: no tool shows it yet, since quotes and bars show closed bars only) plus `BACKTESTER_SLIPPAGE_TICKS` in the order's direction, stamped at the moment. Nothing after the moment is read: not that bar's high, low or close, nor later bars. When the moment is a bar's open this is the harness backtester's fill exactly. If no bar contains the moment (no trade in that minute), the order waits in `list_open_orders` for the next bar's open, the next price there is. With `BACKTESTER_MARKET_FILL=next-bar`: always the next bar opening at or after the moment (at once only when the clock sits exactly on a bar's open). In the session's last minute, and in the last whole minute before `BACKTESTER_END`, a market order fills (the bar contains the moment); other orders need a next bar in the same trading day and the window. |
 | `join_bid` / `join_ask` on arrival | Join the last close. When that price is marketable at the open of the bar containing the moment (a buy at or above it, a sell at or below it) they fill at once at the limit or the better open, without slippage, stamped at the moment; otherwise they rest as limits. |
 | Stop (`stop`, stop-loss legs, trailing stops) | The stop price less slippage; if the bar opens through the stop, the bar's open less slippage. |
-| Limit (`limit`, take-profit legs, `join_bid`/`join_ask`) | The limit price, or a better open. No slippage. Touch fills. |
+| Limit (`limit`, take-profit legs, `join_bid`/`join_ask`) | The limit price, or a better open. No slippage. Touch fills (`BACKTESTER_FILL_MODEL=touch`, the default); with `queue`, a reached limit also needs a trade through its price or its queue traded ([Queue fills](#queue-fills-backtester_fill_modelqueue)). |
 | Stop and target touched in one bar | The stop fills (the conservative reading). |
 | Brackets | Legs sit `ticks` from the entry's fill price (slippage included). A market entry's legs are checked from the first bar opening at or after the fill: on its fill bar when it filled at that bar's open; from the next bar when it filled inside a bar (the rest of that bar is not checked: its high or low may have come before the fill, and the part after it is unknown, so it is left out rather than guessed; a next bar that opens through a leg fills it at that open, gap rule). A filled leg cancels its sibling (OCO); all bracket legs are cancelled when the position is flat or reverses, and a leg never opens a position. An order that only reduces the position gets no legs; one that goes through flat gets legs for the new part. |
 | Limit or stop entries filled inside a bar | Their stop-loss leg is checked on the same bar too (pessimistic: the stop is assumed hit after the entry), at its own price less slippage; the take-profit leg from the next bar. Fills inside a bar are stamped at the bar's close. |
@@ -244,6 +245,37 @@ The fill engine (`src/fills.ts`) is ported from the harness's simulated broker, 
 | Modify / cancel | Take effect at once, as at a live broker (and the sim-broker's `cancel()`): a cancelled order never fills; a modified order is checked on its new terms from the bar in progress on (a bar is settled only once it closes, so the new terms apply to that whole minute, up to 59 seconds before the modify). A waiting market order can't be modified; cancel it. |
 | Trailing stop | Placed at `trailPrice` (an absolute level); after each bar the stop follows the bar's extreme at the original distance, never loosening. The harness runner trails with `modify_order` instead. |
 | P&L and fees | Ticks × tick value × size; fees per side per contract on every fill. Daily P&L resets at 17:00 CT (18:00 ET). |
+
+### Queue fills (`BACKTESTER_FILL_MODEL=queue`)
+
+A touch fill is optimistic: live, a price that is touched and turns often leaves a resting order unfilled in the queue,
+and those are exactly the trades a fade at a level is made of. With `BACKTESTER_FILL_MODEL=queue` a resting limit (an
+entry, a reducing limit, a take-profit leg) that a bar reaches fills only when:
+
+- **the bar trades through its price by at least one tick** (a buy limit: the bar's low a tick or more under it; a
+  sell: the high a tick or more over it); or
+- **the volume traded at its price exceeds the size resting ahead of it** (FIFO). The size ahead is read from the order
+  book when the order is placed (or its limit modified: a new price joins the back of that price's queue): at the best
+  bid (a buy) its size, inside the spread 0, behind it the size of the last L2 change at that price in the 5 minutes
+  before (`store.ts#queueAt`, `events.ts#queueAhead`). The volume at the price is the store's per-minute volume at price
+  (`get_bars` flow's), counted over the minutes the order was live and reached (each minute once), from the minute it
+  became live (no look-back, as every resting order).
+
+What it does not know is counted against the order, never for it:
+
+- the queue is unknown (`queueAhead: null`) when the book didn't show the price (deeper than the depth the data keeps,
+  no quote on that side, a day without order-book data) and for a take-profit leg, which the server places inside a
+  fill (the book can't be read there): such an order fills only through its price;
+- the per-minute volume at price counts the prints the flow engine could side; the few it can't are left out, so the
+  queue is traded no faster than it was;
+- a CSV series (no store) or a minute without flow counts no volume: only a trade through fills.
+
+An MNQ order reads NQ's book and NQ's volume at the price (the store holds NQ only): the queue and the volume that
+trades it are in the same contract, a proxy for the micro's own. Fills stay stamped at the close of the one-minute bar
+they happen in (the bar rule), and the order shows how it filled: `search_orders` adds `queueAhead` and, once filled,
+`fillModel` (`through` or `queue`). Stops, stop-loss legs and market orders keep their rules (slippage, gap opens). A
+run records its fill model when it is created and refuses a process set otherwise (a run created before the setting
+fills on a touch).
 
 **`close_position` and partial closes.** By default a close fills when it is sent (above), so it waits only when no bar contains the moment or in a `next-bar` run; the rules below are for a waiting close. `close_position` is always taken and means "flat after everything sent before it". It fills in arrival order with the contract's other waiting market orders and flattens whatever is open when it fills, so the position ends flat even with an add waiting beside it. If something else flattens the position first, the close stays visible as an open reduce-only order on a flat contract until its bar: it then flattens an entry sent before it that reopened the position, or cancels itself. Sending it again while one waits is a no-op (success, nothing added), unless a client market order arrived after the waiting close: then the close moves after that order (the waiting one shows `cancelled`). While a close waits, new orders are checked at placement against the flat position it will leave (a sell "reducing" a long the close will remove is an opening order: limits and the daily loss apply). Arrival is when an order was placed: one placed before a close and modified after it still counts as sent before it. `partial_close_position` never closes more than is open; while a `close_position` waits it reduces what was sent after the close, and with nothing sent after it answers `OrderPending`. Closes are never cancelled by other fills: each closes what it can when it fills and cancels itself otherwise. Orders that only reduce (closes, bracket legs) carry `reduceOnly: true` (an extra field) in order results.
 
@@ -430,7 +462,7 @@ Register it as a broker in `~/.futures-trading-harness/brokers.json` (an entry l
       "env": [
         "BACKTESTER_DATA_DIR", "BACKTESTER_CLOCK_FILE", "BACKTESTER_NOW", "BACKTESTER_START", "BACKTESTER_END",
         "BACKTESTER_RUN_ID", "BACKTESTER_STATE_DIR", "BACKTESTER_ACCOUNT_ID", "BACKTESTER_ACCOUNT_NAME",
-        "BACKTESTER_START_BALANCE", "BACKTESTER_SLIPPAGE_TICKS", "BACKTESTER_FEES_MICRO", "BACKTESTER_FEES_MINI", "BACKTESTER_MARKET_FILL",
+        "BACKTESTER_START_BALANCE", "BACKTESTER_SLIPPAGE_TICKS", "BACKTESTER_FEES_MICRO", "BACKTESTER_FEES_MINI", "BACKTESTER_MARKET_FILL", "BACKTESTER_FILL_MODEL",
         "BACKTESTER_TRADING_ENABLED", "BACKTESTER_ALLOWED_ACCOUNT_IDS", "BACKTESTER_ALLOWED_SYMBOLS",
         "BACKTESTER_MAX_ORDER_SIZE", "BACKTESTER_MAX_POSITION_SIZE", "BACKTESTER_MAX_DAILY_LOSS",
         "BACKTESTER_JOURNAL_PATH", "BACKTESTER_MCP_ENTRY"

@@ -182,3 +182,25 @@ export function minuteIndex(ts: Float64Array): Array<[number, number]> {
   }
   return out;
 }
+
+/**
+ * The size resting ahead of a new limit order at `price` on `side` (BACKTESTER_FILL_MODEL "queue", FIFO): from the
+ * quote state when the order went in and the L2 changes before it. A buy (bid side): at the best bid, the bid size;
+ * above it (inside the spread), 0; below it, the size of the last L2 change at that price on the bid side (0 when it
+ * was removed). The mirror for a sell. Null when the book doesn't show it: no quote on that side, or no L2 change at
+ * that price in the window read (the order then fills only on a trade through its price).
+ */
+export function queueAhead(quote: QuoteState, depth: DepthEvent[], side: 0 | 1, price: number): number | null {
+  const bid = side === 0;
+  const touch = bid ? quote.bid : quote.ask;
+  const touchSize = bid ? quote.bidSize : quote.askSize;
+  if (touch === null || touchSize === null) return null;
+  if (price === touch) return touchSize;
+  if (bid ? price > touch : price < touch) return 0;
+  const want = bid ? "bid" : "ask";
+  for (let i = depth.length - 1; i >= 0; i--) {
+    const e = depth[i];
+    if (e.side === want && e.price === price) return e.size;
+  }
+  return null;
+}

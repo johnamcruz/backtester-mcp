@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { aggregate, BarStore, MINUTE, type AggUnit, type BarSeries, type OutBar } from "./bars.js";
 import { addDays, etDate, etDayBounds, parseMonthCode, tradingDayStartEt, type EtDate } from "./calendar.js";
 import { readNow } from "./clock.js";
-import type { Config, MarketFill } from "./config.js";
+import type { Config, FillModel, MarketFill } from "./config.js";
 import { ORDER_TYPES } from "./enums.js";
 import { FLOW_TICK } from "./flowstore.js";
 import { COMPLETE, flowBars, flowRange, flowSourceContract, plainFlow, sessionReadFrom, spanMinutes, type BarWithFlow } from "./flowtools.js";
@@ -31,6 +31,7 @@ import {
   exposureAfter,
   type SimOrder,
   type SimPosition,
+  type QueueModel,
 } from "./fills.js";
 import { roundTrips, type FillInfo, type RoundTrip } from "./metrics.js";
 import type { Trade } from "./performance.js";
@@ -223,6 +224,8 @@ interface RunSettings {
   feesMini: number;
   /** Missing in runs created before it was pinned: those filled market orders at the next bar ("next-bar"). */
   marketFill: MarketFill;
+  /** Missing in runs created before it was pinned: those filled resting limits on a touch ("touch"). */
+  fillModel?: FillModel;
   /** The data source the run started on, pinned at its first call (runs created before it: the CSV series). */
   data?: DataPin;
 }
@@ -271,6 +274,8 @@ export interface PlaceRequest {
   customTag: string | null;
   stopLossBracket: BracketSpec | null;
   takeProfitBracket: BracketSpec | null;
+  /** BACKTESTER_FILL_MODEL "queue", a limit: the size resting ahead of it at placement (queueFor), null unknown. */
+  queueAhead?: number | null;
 }
 
 export interface ModifyRequest {
@@ -285,6 +290,8 @@ export interface ModifyRequest {
    * size increase is refused here (fail closed), a cut is taken (it only reduces risk).
    */
   noGrowth?: boolean;
+  /** BACKTESTER_FILL_MODEL "queue", a new limitPrice: the size resting ahead at the new price now (the queue restarts). */
+  queueAhead?: number | null;
 }
 
 export interface BarsRequest {
@@ -459,6 +466,7 @@ export class ReplayExchange {
       feesMicro: c.feesMicro,
       feesMini: c.feesMini,
       marketFill: c.marketFill,
+      fillModel: c.fillModel,
     };
   }
 
@@ -517,12 +525,16 @@ export class ReplayExchange {
 
   private checkRunSettings(state: State): void {
     const mine = this.settings();
-    state.settings = state.settings ? { ...state.settings, marketFill: state.settings.marketFill ?? "next-bar" } : { ...mine, marketFill: "next-bar" };
+    state.settings = state.settings
+      ? { ...state.settings, marketFill: state.settings.marketFill ?? "next-bar", fillModel: state.settings.fillModel ?? "touch" }
+      : { ...mine, marketFill: "next-bar", fillModel: "touch" };
     const diff = (Object.keys(mine) as Array<keyof RunSettings>).filter((k) => k !== "data" && state.settings?.[k] !== mine[k]);
     if (diff.length) {
       const hint = diff.includes("marketFill")
         ? ` To continue this run, set BACKTESTER_MARKET_FILL=${state.settings.marketFill} (runs created before market orders filled at the replay moment keep next-bar).`
-        : "";
+        : diff.includes("fillModel")
+          ? ` To continue this run, set BACKTESTER_FILL_MODEL=${state.settings.fillModel} (runs created before the setting fill resting limits on a touch).`
+          : "";
       throw new ReplayError(
         `This process's settings differ from run ${this.config.runId}'s (${diff.map((k) => `${k} ${mine[k]} vs ${state.settings?.[k]}`).join(", ")}). ` +
           "Use the run's settings, or a new BACKTESTER_RUN_ID." +
@@ -739,6 +751,46 @@ export class ReplayExchange {
     return { accountId: state.accountId, contractId, at: iso(at), closed, cancelled, result };
   }
 
+  /**
+   * BACKTESTER_FILL_MODEL "queue": closeBar's queue model for contract `c` (fills.ts#queueFills). The volume at a price
+   * in a minute is the derived store's per-minute volume at price for the contract month (sided prints: the store
+   * keeps no volume for the few prints it can't side, so the queue is traded no faster than it was); a CSV series or a
+   * minute the store has no flow for gives none (a resting limit then fills only through its price). Null under "touch".
+   */
+  private queueModel(c: ContractSpec, cutoff: number): QueueModel | null {
+    if (this.config.fillModel !== "queue") return null;
+    const run = this.run;
+    const code = c.expiry;
+    const byMinute = new Map<number, Map<number, number> | null>();
+    const volumeAt = (minute: number, price: number): number | null => {
+      if (!run || !code) return null;
+      if (!byMinute.has(minute)) {
+        const r = run.flowRecords(c.dataRoot, code, minute, minute, cutoff);
+        const rec = r?.byMinute.get(minute);
+        byMinute.set(minute, rec && Array.isArray(rec.vap) ? new Map(rec.vap.map(([p, bidVol, askVol]) => [p, bidVol + askVol])) : null);
+      }
+      const at = byMinute.get(minute);
+      return at ? (at.get(price) ?? 0) : null;
+    };
+    return { tickSize: c.tickSize, volumeAt };
+  }
+
+  /**
+   * BACKTESTER_FILL_MODEL "queue": the size resting ahead of a limit placed now at `price` on `side` of `contractId`
+   * (store.ts#queueAt, the book of the contract's data root on the clock's ET day), or null (unknown: "touch", a CSV
+   * series, no order-book data, or the book didn't show the price). Read before place/modify, outside the lock.
+   */
+  async queueFor(contractId: string, side: Side, price: number | null): Promise<number | null> {
+    const c = specOf(contractId);
+    if (this.config.fillModel !== "queue" || !c || !c.expiry || price === null || !this.derived) return null;
+    const t = this.clock().getTime();
+    try {
+      return await this.derived.queueAt(c.dataRoot, etDate(t), t, side, price);
+    } catch {
+      return null;
+    }
+  }
+
   /** Process the bar events in (from, cutoff]: opens of bars after `from`, closes of bars closed by `cutoff`. */
   private syncBars(state: State, from: number, cutoff: number): void {
     const contracts = [...new Set(state.orders.filter((o) => o.status === STATUS.open).map((o) => o.contractId))].sort();
@@ -748,7 +800,7 @@ export class ReplayExchange {
       const c = specOf(contractId);
       if (!c || !this.hasData(c)) return [];
       const s = this.data(c);
-      return [{ contractId, s, fs: this.spec(c), book: this.book(state, contractId), i: s.lowerBound(from - MINUTE + 1) }];
+      return [{ contractId, s, fs: this.spec(c), book: this.book(state, contractId), i: s.lowerBound(from - MINUTE + 1), q: this.queueModel(c, cutoff) }];
     });
     const ids = this.ids(state);
     const active = (k: (typeof curs)[number]) => k.i < k.s.length && k.s.t[k.i] <= cutoff && k.book.orders.some((o) => o.status === STATUS.open);
@@ -767,7 +819,7 @@ export class ReplayExchange {
         for (const k of group) fn(k, this.hooks(state, k.contractId), true);
       };
       if (t > from) pass((k, h) => openBar(k.book, k.s.bar(k.i), k.fs, ids, h));
-      if (t + MINUTE <= cutoff) pass((k, h, last) => closeBar(k.book, k.s.bar(k.i), k.fs, ids, h, last));
+      if (t + MINUTE <= cutoff) pass((k, h, last) => closeBar(k.book, k.s.bar(k.i), k.fs, ids, h, last, k.q));
       for (const k of group) k.i++;
     }
     for (const k of curs) this.adopt(state, k.book, k.contractId);
@@ -873,6 +925,10 @@ export class ReplayExchange {
       reduceOnly: o.role !== "order",
       // Extra field: cancelled, or a close made, by the server when the data left the contract.
       ...(o.rollSettlement ? { rollSettlement: true } : {}),
+      // Extra fields (BACKTESTER_FILL_MODEL "queue", a resting limit): the size that rested ahead of it when placed (null:
+      // unknown, it fills only through its price), and how it filled: "through" (traded through by a tick) or "queue".
+      ...(o.queueAhead !== undefined ? { queueAhead: o.queueAhead } : {}),
+      ...(o.fillModel ? { fillModel: o.fillModel } : {}),
       // The interface's `bracket`, exactly as projectx-mcp sets it (its enums.ts bracketOf): a stop-type
       // (4) order carrying the platform's stop-leg tag (ending "-SL") is marked. Here that is a stop leg
       // (whose tag this server leaves null), or any stop whose own customTag ends "-SL", as live marks it.
@@ -1352,6 +1408,7 @@ export class ReplayExchange {
         filledPrice: null,
         customTag: req.customTag,
       };
+      if (this.config.fillModel === "queue" && isLimitType(req.type)) Object.assign(order, { queueAhead: req.queueAhead ?? null, queueTraded: 0 });
       order.customTag ??= this.freeTag(state, order.id);
       if (stopPrice !== null) order.stopAt = [[t, stopPrice, state.nextTradeId]];
       state.orders.push(order);
@@ -1400,6 +1457,8 @@ export class ReplayExchange {
       const patch: Partial<SimOrder> = {};
       if (req.size !== null) patch.size = req.size;
       if (req.limitPrice !== null) patch.limitPrice = req.limitPrice;
+      // Queue model: a new price is a new place in a new queue (the old one's traded volume no longer counts).
+      if (req.limitPrice !== null && req.limitPrice !== o.limitPrice && this.config.fillModel === "queue" && isLimitType(o.type)) Object.assign(patch, { queueAhead: req.queueAhead ?? null, queueTraded: 0, queueMinute: undefined });
       if (req.stopPrice !== null) patch.stopPrice = req.stopPrice;
       if (req.trailPrice !== null) {
         const last = this.lastClose(this.data(c), now);

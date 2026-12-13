@@ -230,7 +230,11 @@ export function createServer(deps: Deps): McpServer {
     const protect = a.type === "market" && !!a.stopLossBracket && opening;
     const signed = signedBrackets(a.side, a.stopLossBracket?.ticks, a.takeProfitBracket?.ticks);
     const snap = snapPrices({ limitPrice: a.limitPrice, stopPrice: a.stopPrice, trailPrice: a.trailPrice }, a.side, specOf(a.contractId)?.tickSize ?? null);
+    // BACKTESTER_FILL_MODEL "queue": the size resting ahead of a limit at its price now, read from the book (async, so
+    // before the order goes in; null under "touch" or when unknown).
+    const queueAhead = a.type === "limit" ? await client.queueFor(a.contractId, SIDES[a.side], snap.prices.limitPrice ?? null) : null;
     const res = client.place({
+      queueAhead,
       accountId: a.accountId,
       contractId: a.contractId,
       type: ORDER_TYPES[a.type],
@@ -624,7 +628,10 @@ export function createServer(deps: Deps): McpServer {
         const tick = specOf(o!.contractId as string)?.tickSize ?? null;
         snap = snapPrices(prices, side, tick, { stopLimit: o!.type === ORDER_TYPES.stop_limit, fields: ["limitPrice", "stopPrice"] });
       }
+      // BACKTESTER_FILL_MODEL "queue": a limit moved to a new price joins the back of that price's queue.
+      const queueAhead = snap.prices.limitPrice !== undefined && o && side ? await client.queueFor(o.contractId as string, SIDES[side], snap.prices.limitPrice ?? null) : null;
       const res = client.modify({
+        queueAhead,
         accountId: a.accountId,
         orderId: a.orderId,
         size: a.size ?? null,

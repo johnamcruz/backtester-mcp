@@ -90,6 +90,18 @@ export interface SimOrder {
   cancelOnFlat?: number[];
   /** Why the broker rejected it at fill time (status rejected). */
   rejectReason?: string | null;
+  /**
+   * BACKTESTER_FILL_MODEL "queue", a resting limit: the size resting at its price and side ahead of it when it was
+   * placed (or its limit last modified), from the order book; null when the book didn't show the price (unknown: only a
+   * trade through the price fills it). Absent on an order placed under "touch" or by the server (a bracket leg).
+   */
+  queueAhead?: number | null;
+  /** The volume traded at its price in the minutes it was live and reached ("queue"): it fills once this exceeds queueAhead. */
+  queueTraded?: number;
+  /** The last minute (bar open, ms) whose volume queueTraded counts: a minute is counted once, however often it is settled. */
+  queueMinute?: number;
+  /** How a resting limit filled under "queue": "through" (traded through by a tick) or "queue" (the queue ahead was traded). */
+  fillModel?: "through" | "queue";
 }
 
 export interface SimPosition {
@@ -234,6 +246,46 @@ export function limitTriggered(bar: BarOHLC, side: Side, limit: number): boolean
 /** Limit fill: the limit, or a better open. No slippage. sim-broker.js#onBar */
 export function limitFillPrice(bar: BarOHLC, side: Side, limit: number): number {
   return side === 0 ? Math.min(bar.o, limit) : Math.max(bar.o, limit);
+}
+
+/**
+ * BACKTESTER_FILL_MODEL "queue" (README "Fills"): what closeBar needs to decide a resting limit the bar reached.
+ * `volumeAt(minute, price)`: the volume traded at that price in the one-minute bar opening at `minute` (the store's
+ * per-minute volume at price), or null when the store has none for that minute.
+ */
+export interface QueueModel {
+  tickSize: number;
+  volumeAt: (minute: number, price: number) => number | null;
+}
+
+/**
+ * A resting limit the bar reached, under the queue model: it fills when the bar traded through its price by at least a
+ * tick (a buy limit: the low a tick or more under it), else when the volume traded at its price, counted over the
+ * minutes it was live and reached, exceeds the size that rested ahead of it (FIFO). An order with no known queue
+ * (queueAhead null or absent: the book didn't show the price, or a bracket leg the server placed) fills only through,
+ * and a minute without volume-at-price data counts nothing. Counts into o.queueTraded; marks o.fillModel.
+ */
+export function queueFills(o: SimOrder, bar: BarOHLC, q: QueueModel): boolean {
+  const limit = o.limitPrice as number;
+  // A tick past the price, with a float tolerance of a quarter tick (prices are on the tick grid).
+  const eps = q.tickSize / 4;
+  const through = o.side === 0 ? bar.l <= limit - q.tickSize + eps : bar.h >= limit + q.tickSize - eps;
+  if (through) {
+    o.fillModel = "through";
+    return true;
+  }
+  // Each minute counts once: closeBar runs twice on a moment (client.ts#syncBars' two passes).
+  if (o.queueMinute === undefined || bar.t > o.queueMinute) {
+    const v = q.volumeAt(bar.t, limit);
+    if (v !== null && v > 0) o.queueTraded = (o.queueTraded ?? 0) + v;
+    o.queueMinute = bar.t;
+  }
+  if (typeof o.queueAhead !== "number") return false;
+  if ((o.queueTraded ?? 0) > o.queueAhead) {
+    o.fillModel = "queue";
+    return true;
+  }
+  return false;
 }
 
 export function triggers(o: SimOrder, bar: BarOHLC): boolean {
@@ -417,11 +469,13 @@ export function restingFillPrice(o: SimOrder, bar: BarOHLC, spec: FillSpec): num
  * Fills inside the bar are stamped at the bar's close. Limits are enforced
  * per fill, in this order, against the position left by the fills before it.
  */
-export function closeBar(book: Book, bar: BarOHLC, spec: FillSpec, ids: Ids, hooks: Hooks = {}, trail = true): SimFill[] {
+export function closeBar(book: Book, bar: BarOHLC, spec: FillSpec, ids: Ids, hooks: Hooks = {}, trail = true, queue: QueueModel | null = null): SimFill[] {
   const end = bar.t + MINUTE;
   const fills: SimFill[] = [];
+  // Under the queue model a reached limit also needs a trade through it or its queue traded (queueFills); stops as ever.
+  const fillsHere = (o: SimOrder) => triggers(o, bar) && (queue === null || !isLimitType(o.type) || queueFills(o, bar, queue));
   const hit = book.orders
-    .filter((o) => o.status === STATUS.open && o.type !== ORDER_TYPES.market && o.activeFrom <= bar.t && triggers(o, bar))
+    .filter((o) => o.status === STATUS.open && o.type !== ORDER_TYPES.market && o.activeFrom <= bar.t && fillsHere(o))
     .sort((a, b) => Number(isStopType(b.type)) - Number(isStopType(a.type)) || a.id - b.id);
   for (const o of hit) {
     if (o.status !== STATUS.open) continue;

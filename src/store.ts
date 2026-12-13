@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { BarSeries, MINUTE } from "./bars.js";
 import { etDate, etDayBounds, sessionsOf, type EtDate } from "./calendar.js";
-import { EMPTY_QUOTE, normalizeL1, normalizeL2, type DepthEvent, type MinuteBars, type QuoteEvent, type QuoteState, type TradeEvent } from "./events.js";
+import { EMPTY_QUOTE, normalizeL1, normalizeL2, queueAhead, type DepthEvent, type MinuteBars, type QuoteEvent, type QuoteState, type TradeEvent } from "./events.js";
 import { ParquetFile } from "./parquet.js";
 import { FLOW_FORMAT, flowRecords, readFlowDay, type FlowDay, type FlowSummary } from "./flowstore.js";
 import { quarantineHashOf, type Conflict, type MinuteRun, type Outside, type Quarantined } from "./dayassign.js";
@@ -542,7 +542,36 @@ export class DerivedStore {
     }
     return out;
   }
+
+  /**
+   * The size resting ahead of a limit order placed at `t` (UTC ms) at `price` on `side` of `root`'s book on ET day
+   * `date` (events.ts#queueAhead), from the L1 quotes and L2 changes in the QUEUE_WINDOW_MS before `t` (the quote state
+   * rebuilt from the window's first quotes). Null when the day has no order-book data or the book doesn't show the price.
+   */
+  async queueAt(root: string, date: EtDate, t: number, side: 0 | 1, price: number): Promise<number | null> {
+    const m = this.manifest(root);
+    const day = readDay(this.dataDir, root, date);
+    if (!m || !day || !day.l1) return null;
+    const src = this.sourceDir ?? m.source;
+    const from = t - QUEUE_WINDOW_MS;
+    const minute = (x: number) => Math.floor(x / 60000) * 60000;
+    const inWindow: Array<[number, number]> = day.sessions.map(([a, b]) => [Math.max(a, from), Math.min(b, t)] as [number, number]).filter(([a, b]) => a < b);
+    if (!inWindow.length) return null;
+    const f1 = await ParquetFile.open(join(src, day.l1.file));
+    const c1 = await f1.read(day.l1.rowGroup, L1_COLUMNS, rowAt(day.l1.index, minute(from), day.l1.rows), rowAt(day.l1.index, minute(t) + 60000, day.l1.rows));
+    const quote = normalizeL1(c1, inWindow, EMPTY_QUOTE, { quotes: false }).end;
+    let depth: DepthEvent[] = [];
+    if (day.l2) {
+      const f2 = await ParquetFile.open(join(src, day.l2.file));
+      const c2 = await f2.read(day.l2.rowGroup, L2_COLUMNS, rowAt(day.l2.index, minute(from), day.l2.rows), rowAt(day.l2.index, minute(t) + 60000, day.l2.rows));
+      depth = normalizeL2(c2, inWindow);
+    }
+    return queueAhead(quote, depth, side, price);
+  }
 }
+
+/** How far back queueAt reads the book before an order: the quote state and the L2 levels last changed in it. */
+export const QUEUE_WINDOW_MS = 5 * 60000;
 
 /** The first row of the first indexed minute at or after `minute` (ms), or `total` when none is. */
 export function rowAt(index: Array<[number, number]>, minute: number, total: number): number {
