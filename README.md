@@ -258,8 +258,9 @@ entry, a reducing limit, a take-profit leg) that a bar reaches fills only when:
   book when the order is placed (or its limit modified: a new price joins the back of that price's queue): at the best
   bid (a buy) its size, inside the spread 0, behind it the size of the last L2 change at that price in the 5 minutes
   before (`store.ts#queueAt`, `events.ts#queueAhead`). The volume at the price is the store's per-minute volume at price
-  (`get_bars` flow's), counted over the minutes the order was live and reached (each minute once), from the minute it
-  became live (no look-back, as every resting order).
+  (`get_bars` flow's), on the order's side only (a buy rests on the bid: the sell-aggressor prints at its price trade
+  the queue ahead of it; buy-aggressor prints there never do), counted over the minutes the order was live and reached
+  (each minute once), from the minute it became live (no look-back, as every resting order).
 
 What it does not know is counted against the order, never for it:
 

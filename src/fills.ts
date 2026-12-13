@@ -250,12 +250,14 @@ export function limitFillPrice(bar: BarOHLC, side: Side, limit: number): number 
 
 /**
  * BACKTESTER_FILL_MODEL "queue" (README "Fills"): what closeBar needs to decide a resting limit the bar reached.
- * `volumeAt(minute, price)`: the volume traded at that price in the one-minute bar opening at `minute` (the store's
- * per-minute volume at price), or null when the store has none for that minute.
+ * `volumeAt(minute, price, side)`: the volume that traded INTO a resting order of that side at that price in the
+ * one-minute bar opening at `minute`: for a buy (resting on the bid) the sell-aggressor prints at the price, for a sell
+ * the buy-aggressor prints (the store's per-minute volume at price, by side), or null when the store has none for that
+ * minute. Prints the other way at the price never trade the queue ahead of a resting order.
  */
 export interface QueueModel {
   tickSize: number;
-  volumeAt: (minute: number, price: number) => number | null;
+  volumeAt: (minute: number, price: number, side: Side) => number | null;
 }
 
 /**
@@ -276,7 +278,7 @@ export function queueFills(o: SimOrder, bar: BarOHLC, q: QueueModel): boolean {
   }
   // Each minute counts once: closeBar runs twice on a moment (client.ts#syncBars' two passes).
   if (o.queueMinute === undefined || bar.t > o.queueMinute) {
-    const v = q.volumeAt(bar.t, limit);
+    const v = q.volumeAt(bar.t, limit, o.side);
     if (v !== null && v > 0) o.queueTraded = (o.queueTraded ?? 0) + v;
     o.queueMinute = bar.t;
   }

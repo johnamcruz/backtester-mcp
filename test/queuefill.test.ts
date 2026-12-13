@@ -21,6 +21,8 @@ const order = (p: Partial<SimOrder>): SimOrder => ({
 const book = (orders: SimOrder[]): Book => ({ orders, position: { id: null, net: 0, averagePrice: 0, openedAt: null } });
 /** A queue model with `vol[minute]` traded at every price (null: no data for that minute). */
 const model = (vol: Record<number, number | null>): QueueModel => ({ tickSize: 0.25, volumeAt: (m) => (m in vol ? vol[m] : null) });
+/** Volume by side: `[sell-aggressor, buy-aggressor]` traded at every price in a minute. */
+const sided = (vol: Record<number, [number, number]>): QueueModel => ({ tickSize: 0.25, volumeAt: (m, _p, side) => (m in vol ? vol[m][side === 0 ? 0 : 1] : null) });
 
 describe("queue fills (BACKTESTER_FILL_MODEL queue)", () => {
   it("a touch at the price with the queue untraded does not fill; touch fills it", () => {
@@ -50,6 +52,16 @@ describe("queue fills (BACKTESTER_FILL_MODEL queue)", () => {
     const sell = order({ side: 1, limitPrice: 100, queueAhead: 1e6, queueTraded: 0 });
     expect(closeBar(book([sell]), bar(99.5, 100, 99, 99.75), MNQ, ids(), {}, true, model({}))).toEqual([]);
     expect(closeBar(book([sell]), bar(99.5, 100.25, 99, 99.75, T + M), MNQ, ids(), {}, true, model({}))).toMatchObject([{ orderId: 1, price: 100 }]);
+  });
+
+  it("only prints into the order's side trade its queue (a buy: sellers hitting the bid; a sell: buyers lifting the offer)", () => {
+    const buy = order({ queueAhead: 5, queueTraded: 0 });
+    expect(queueFills(buy, bar(100.5, 101, 100, 100.5), sided({ [T]: [0, 100] }))).toBe(false);
+    expect(buy.queueTraded).toBe(0);
+    expect(queueFills(buy, bar(100.5, 101, 100, 100.5, T + M), sided({ [T + M]: [6, 0] }))).toBe(true);
+    const sell = order({ side: 1, queueAhead: 5, queueTraded: 0 });
+    expect(queueFills(sell, bar(99.5, 100, 99.5, 99.75), sided({ [T]: [100, 0] }))).toBe(false);
+    expect(queueFills(sell, bar(99.5, 100, 99.5, 99.75, T + M), sided({ [T + M]: [0, 6] }))).toBe(true);
   });
 
   it("a minute settled twice (the client's two passes) counts its volume once", () => {

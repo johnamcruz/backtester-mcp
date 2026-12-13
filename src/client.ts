@@ -752,25 +752,30 @@ export class ReplayExchange {
   }
 
   /**
-   * BACKTESTER_FILL_MODEL "queue": closeBar's queue model for contract `c` (fills.ts#queueFills). The volume at a price
-   * in a minute is the derived store's per-minute volume at price for the contract month (sided prints: the store
-   * keeps no volume for the few prints it can't side, so the queue is traded no faster than it was); a CSV series or a
+   * BACKTESTER_FILL_MODEL "queue": closeBar's queue model for contract `c` (fills.ts#queueFills). The volume that trades a
+   * resting order's queue in a minute is the derived store's per-minute volume at its price on its side (a buy: the
+   * sell-aggressor prints; the store keeps no volume for the few prints it can't side, so the queue is traded no faster
+   * than it was); a CSV series or a
    * minute the store has no flow for gives none (a resting limit then fills only through its price). Null under "touch".
    */
   private queueModel(c: ContractSpec, cutoff: number): QueueModel | null {
     if (this.config.fillModel !== "queue") return null;
     const run = this.run;
     const code = c.expiry;
-    const byMinute = new Map<number, Map<number, number> | null>();
-    const volumeAt = (minute: number, price: number): number | null => {
+    // Per minute: price -> [bid-side volume (sell aggressor), ask-side volume (buy aggressor)].
+    const byMinute = new Map<number, Map<number, [number, number]> | null>();
+    const volumeAt = (minute: number, price: number, side: Side): number | null => {
       if (!run || !code) return null;
       if (!byMinute.has(minute)) {
         const r = run.flowRecords(c.dataRoot, code, minute, minute, cutoff);
         const rec = r?.byMinute.get(minute);
-        byMinute.set(minute, rec && Array.isArray(rec.vap) ? new Map(rec.vap.map(([p, bidVol, askVol]) => [p, bidVol + askVol])) : null);
+        byMinute.set(minute, rec && Array.isArray(rec.vap) ? new Map(rec.vap.map(([p, bidVol, askVol]) => [p, [bidVol, askVol]])) : null);
       }
       const at = byMinute.get(minute);
-      return at ? (at.get(price) ?? 0) : null;
+      if (!at) return null;
+      const v = at.get(price);
+      // A buy rests on the bid: sellers hitting it trade its queue; a sell rests on the offer: buyers lifting it.
+      return v ? (side === 0 ? v[0] : v[1]) : 0;
     };
     return { tickSize: c.tickSize, volumeAt };
   }
