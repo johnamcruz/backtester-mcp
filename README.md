@@ -158,7 +158,7 @@ Every option is in [.env.example](.env.example). Settings come from the environm
 | `BACKTESTER_BALANCE_SCHEDULE` | unset | Replay only: a JSON file of `{ at, balance, dayPnl }` entries the replay driver appends (a practice day that starts from an account state part way through an attempt). From each entry's time the balance is its `balance` plus later fills, and today's realized P&L (the daily loss limit, the account snapshot) counts its `dayPnl`. Re-read on every call; a missing file is no schedule, a malformed one fails the account read. Never a live setting; not shown in `get_server_config` |
 | `BACKTESTER_SLIPPAGE_TICKS` | `1` | Ticks of slippage per market and stop fill |
 | `BACKTESTER_FEES_MICRO` / `BACKTESTER_FEES_MINI` | `0.37` / `1.40` | Fees per side per contract |
-| `BACKTESTER_FILL_MODEL` | `touch` | How resting limits fill (see [Queue fills](#queue-fills-backtester_fill_modelqueue)): `touch` when a bar reaches the price, as the harness's simulated broker; `queue` only on a trade through the price by a tick, or once the volume traded at the price exceeds the size that rested ahead of the order. Pinned per run |
+| `BACKTESTER_FILL_MODEL` | `touch` | How resting limits fill (see [Queue fills](#queue-fills-backtester_fill_modelqueue)): `touch` when a bar reaches the price, as the harness's simulated broker; `queue` only on a trade through the price by a tick, or once the volume traded at the price covers the size that rested ahead of the order plus its own size (all or nothing). Pinned per run |
 | `BACKTESTER_MARKET_FILL` | `now` | When market orders fill (see [Fills](#fills)): `now` at the replay moment they are placed, as live; `next-bar` at the next one-minute bar's open (the rule before this setting; runs created then keep it) |
 | `BACKTESTER_JOURNAL_PATH` | `<state dir>/journal.jsonl` | The journal (same JSONL format as projectx-mcp's; the harness's order gate reads it) |
 | `BACKTESTER_TRADING_ENABLED` | `false` | Order tools are refused unless `true` |
@@ -254,7 +254,9 @@ entry, a reducing limit, a take-profit leg) that a bar reaches fills only when:
 
 - **the bar trades through its price by at least one tick** (a buy limit: the bar's low a tick or more under it; a
   sell: the high a tick or more over it); or
-- **the volume traded at its price exceeds the size resting ahead of it** (FIFO). The size ahead is read from the order
+- **the volume traded at its price covers the size resting ahead of it plus the order's own size** (FIFO:
+  `queueTraded >= queueAhead + size`). All or nothing: an order fills whole, never in part; until its own size has
+  traded too, only a trade through fills it (a size-3 buy with 5 ahead needs 8 sold into the bid, not 6). The size ahead is read from the order
   book when the order is placed (or its limit modified: a new price joins the back of that price's queue): at the best
   bid (a buy) its size, inside the spread 0, behind it the size of the last L2 change at that price in the 5 minutes
   before (`store.ts#queueAt`, `events.ts#queueAhead`). The data's book keeps about ten levels a side: a price deeper

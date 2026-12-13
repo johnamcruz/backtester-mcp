@@ -297,3 +297,29 @@ describe("the tape settled to the clock on every call (no print is skipped or se
     expect(new DerivedStore(b.dataDir, b.source).printsIn("NQ", "H24", S("2024-03-07T14:30:00Z"))).toBe(null);
   });
 });
+
+describe("a queue fill needs the order's own size traded too (all or nothing, no partials)", () => {
+  // The review's q.mjs: a size-3 buy limit at 100 with 5 ahead. 6 sell-aggressor lots at 100 trade the queue ahead and
+  // one of its own 3: not filled. 8 (5 + 3) fill it whole; a trade through fills it whatever traded at the price.
+  it("bar rule: 6 traded vs 5 ahead + 3 own does not fill; 8 fills; a trade-through fills", () => {
+    const q = (v: number): QueueModel => ({ tickSize: 0.25, volumeAt: () => v });
+    const o = order({ size: 3, queueAhead: 5, queueTraded: 0 });
+    expect(queueFills(o, bar(100.5, 101, 100, 100.5), q(6))).toBe(false);
+    const full = order({ size: 3, queueAhead: 5, queueTraded: 0 });
+    expect(queueFills(full, bar(100.5, 101, 100, 100.5), q(8))).toBe(true);
+    expect(full.fillModel).toBe("queue");
+    const through = order({ size: 3, queueAhead: 5, queueTraded: 0 });
+    expect(queueFills(through, bar(100.5, 101, 99.75, 100.5), q(0))).toBe(true);
+    expect(through.fillModel).toBe("through");
+  });
+  it("tape: the fill is at the print that trades the last of its own size, never before", () => {
+    const rows: Array<[number, number, number, number]> = [[1000, 100, 6, -1], [2000, 100, 1, -1], [3000, 100, 1, -1]];
+    const q: QueueModel = { tickSize: 0.25, volumeAt: () => null, printsIn: (m) => (m === T ? { t: rows.map((r) => T + r[0]), price: rows.map((r) => r[1]), size: rows.map((r) => r[2]), side: rows.map((r) => r[3]) } : null) };
+    const o = order({ size: 3, queueAhead: 5, queueTraded: 0 });
+    expect(closeBar(book([o]), bar(100.25, 100.25, 100, 100), MNQ, ids(), {}, true, q)).toMatchObject([{ orderId: 1, price: 100, size: 3, time: T + 3000 }]);
+    const short = order({ size: 3, queueAhead: 5, queueTraded: 0 });
+    const only6: QueueModel = { ...q, printsIn: (m) => (m === T ? { t: [T + 1000], price: [100], size: [6], side: [-1] } : null) };
+    expect(closeBar(book([short]), bar(100.25, 100.25, 100, 100), MNQ, ids(), {}, true, only6)).toEqual([]);
+    expect(short.status).toBe(STATUS.open);
+  });
+});

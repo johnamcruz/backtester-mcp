@@ -96,7 +96,7 @@ export interface SimOrder {
    * trade through the price fills it). Absent on an order placed under "touch" or by the server (a bracket leg).
    */
   queueAhead?: number | null;
-  /** The volume traded at its price in the minutes it was live and reached ("queue"): it fills once this exceeds queueAhead. */
+  /** The volume traded at its price in the minutes it was live and reached ("queue"): it fills once this reaches queueAhead + size (queueDone). */
   queueTraded?: number;
   /** The last minute (bar open, ms) whose volume queueTraded counts: a minute is counted once, however often it is settled. */
   queueMinute?: number;
@@ -286,7 +286,8 @@ export interface MinutePrints {
 /**
  * A resting limit the bar reached, under the queue model: it fills when the bar traded through its price by at least a
  * tick (a buy limit: the low a tick or more under it), else when the volume traded at its price, counted over the
- * minutes it was live and reached, exceeds the size that rested ahead of it (FIFO). An order with no known queue
+ * minutes it was live and reached, covers the size that rested ahead of it (FIFO) plus its own size (queueDone: all or
+ * nothing, never a partial fill). An order with no known queue
  * (queueAhead null or absent: the book didn't show the price, or a bracket leg the server placed) fills only through,
  * and a minute without volume-at-price data counts nothing. Counts into o.queueTraded; marks o.fillModel.
  */
@@ -305,12 +306,17 @@ export function queueFills(o: SimOrder, bar: BarOHLC, q: QueueModel): boolean {
     if (v !== null && v > 0) o.queueTraded = (o.queueTraded ?? 0) + v;
     o.queueMinute = bar.t;
   }
-  if (typeof o.queueAhead !== "number") return false;
-  if ((o.queueTraded ?? 0) > o.queueAhead) {
-    o.fillModel = "queue";
-    return true;
-  }
-  return false;
+  if (!queueDone(o)) return false;
+  o.fillModel = "queue";
+  return true;
+}
+
+/**
+ * The queue ahead and the order's own size have traded at its price (queueTraded >= queueAhead + size): it fills whole.
+ * All or nothing: no partial fill on the part of its size that traded; until all of it has, only a trade-through fills it.
+ */
+export function queueDone(o: SimOrder): boolean {
+  return typeof o.queueAhead === "number" && (o.queueTraded ?? 0) >= o.queueAhead + o.size;
 }
 
 export function triggers(o: SimOrder, bar: BarOHLC): boolean {
@@ -547,7 +553,7 @@ function tapeTrigger(o: SimOrder, price: number, size: number, aggressor: number
   }
   // Filled at the print that traded past the queue: on a second settle of the minute (its count already made), at the
   // same print again, never at an earlier one.
-  if (mark >= (o.queueMark as number) && typeof o.queueAhead === "number" && (o.queueTraded ?? 0) > o.queueAhead) return "queue";
+  if (mark >= (o.queueMark as number) && queueDone(o)) return "queue";
   return null;
 }
 
