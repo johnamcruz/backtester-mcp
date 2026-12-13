@@ -283,6 +283,25 @@ describe("the tape settled to the clock on every call (no print is skipped or se
     expect([o.status, o.filledPrice, o.fillStamp]).toEqual([2, 18003.25, "trade"]);
   });
 
+  it("B4: a market order at a minute boundary fills at the last print before the moment (the minute before), never the minute's open after it", async () => {
+    const { s, orders } = await world([tr("2024-03-07T14:31:40Z", 18005), tr("2024-03-07T14:32:10Z", 18009)], "2024-03-07T14:32:00Z");
+    const placed = await s.call("place_order", { accountId: 1, contractId: "BT.MNQ.H24", side: "buy", type: "market", size: 1, rationale: R });
+    expect(placed.data, placed.text).toMatchObject({ success: true });
+    const o = (await orders()).find((x: any) => x.id === placed.data.orderId);
+    expect([o.status, o.filledPrice, o.fillStamp]).toEqual([2, 18005.25, "trade"]);
+  });
+
+  it("B4: the look-back is bounded (LAST_PRINT_LOOKBACK_MINUTES): past it, the minute's open is the price", async () => {
+    const { DerivedStore, LAST_PRINT_LOOKBACK_MINUTES } = await import("../src/store.js");
+    const { builtStore } = await import("./storefixture.js");
+    const b = await builtStore({ "2024-03-07": { l1: [...q(S("2024-03-07T14:30:00Z"), 18001.75), tr("2024-03-07T14:30:05Z", 18002), tr("2024-03-07T14:45:05Z", 18003)] } }, ["202403", "202403"]);
+    const st = new DerivedStore(b.dataDir, b.source);
+    const at = S("2024-03-07T14:31:00Z");
+    expect(st.lastPrint("NQ", "H24", at, at)).toBe(18002);
+    const far = S("2024-03-07T14:30:00Z") + (LAST_PRINT_LOOKBACK_MINUTES + 1) * 60000;
+    expect(st.lastPrint("NQ", "H24", far, far)).toBe(null);
+  });
+
   it("the manifest lists the tape days; a tape not listed is never read (a run pinned to a manifest fills one way)", async () => {
     const { builtStore } = await import("./storefixture.js");
     const { DerivedStore } = await import("../src/store.js");

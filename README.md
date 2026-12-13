@@ -288,8 +288,10 @@ Every call settles the tape up to the replay clock first (the prints of the minu
 per-contract cursor in the run's state keeps each print settled once): an order modified or cancelled at :30 finds what
 the prints before :30 did (a stop hit at :10 is filled at :10 at its old price; the modify answers that no working order
 is there), and the prints after :30 meet the new terms; the minute's close settles the rest. A market order (an entry,
-`close_position`, `partial_close_position`) fills at the last print at or before the moment plus slippage, stamped at
-the moment (the minute's open only before its first print). The days with a tape are listed in the manifest
+`close_position`, `partial_close_position`) fills at the last print before the moment plus slippage, stamped at
+the moment: searched in the moment's minute and then back over at most 5 earlier minutes of the same day
+(`store.ts#LAST_PRINT_LOOKBACK_MINUTES`), so a moment on a minute boundary reads the minute before it; the minute's
+open only when no print is found there. The days with a tape are listed in the manifest
 (`tape.days`), and only those are read, so a run pinned to a manifest fills one way. Without a tape (not built, stale, a CSV series, a
 day without L1, another contract than the day's front) the minute settles on the bar's range as above, stamped at its
 close. The order shows which: `fillStamp` `trade` or `bar-close`; `get_server_config.fillStamp` is `trade` under

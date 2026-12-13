@@ -573,16 +573,24 @@ export class DerivedStore {
   }
 
   /**
-   * The last print of contract `code` at or before `t` (UTC ms) in the minute that opened at `minute` (the minute holding
-   * `t`; its open, the bar's, is the first print at or after the minute), from the tape: the market at that moment.
-   * Null without a tape (as printsIn) or before the minute's first print (the bar's open is then the price).
+   * The last print of contract `code` strictly before `t` (UTC ms), from the tape: the market at that moment. Searched in
+   * the minute that opened at `minute` (the minute holding `t`) and then back, minute by minute, over at most
+   * LAST_PRINT_LOOKBACK_MINUTES earlier minutes of the same ET day (one decoded tape day is held per root), so a moment on
+   * a minute boundary reads the minute before, never the open of the minute after it. Null without a tape (as printsIn)
+   * or with no print in the look-back: the bar's open is then the price.
    */
   lastPrint(root: string, code: string, t: number, minute: number): number | null {
-    const p = this.printsIn(root, code, minute);
-    if (!p) return null;
-    let k = -1;
-    for (let i = 0; i < p.t.length && p.t[i] <= t; i++) k = i;
-    return k >= 0 ? p.price[k] : null;
+    const date = etDate(minute);
+    for (let k = 0; k <= LAST_PRINT_LOOKBACK_MINUTES; k++) {
+      const m = minute - k * 60000;
+      if (etDate(m) !== date) break;
+      const p = this.printsIn(root, code, m);
+      if (!p) return null;
+      let last = -1;
+      for (let i = 0; i < p.t.length && p.t[i] < t; i++) last = i;
+      if (last >= 0) return p.price[last];
+    }
+    return null;
   }
 
   /**
@@ -614,6 +622,8 @@ export class DerivedStore {
 
 /** How far back queueAt reads the book before an order: the quote state and the L2 levels last changed in it. */
 export const QUEUE_WINDOW_MS = 5 * 60000;
+/** How many minutes before the moment's own lastPrint searches for the last print (a quiet market's last trade). */
+export const LAST_PRINT_LOOKBACK_MINUTES = 5;
 
 /** The first row of the first indexed minute at or after `minute` (ms), or `total` when none is. */
 export function rowAt(index: Array<[number, number]>, minute: number, total: number): number {
