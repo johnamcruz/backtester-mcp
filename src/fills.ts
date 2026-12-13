@@ -588,17 +588,9 @@ export function settleTape(book: Book, minute: number, upTo: number, spec: FillS
         if (how !== "stop") o.fillModel = how;
       }
     }
-    // A trailing stop follows the market print by print at its distance, never loosening (as trailStep does per bar): a
-    // buy trails the low (stop = print + distance when lower), a sell the high. On every pass: it only ever tightens, so
-    // a pass that reads the same prints again leaves it where it was.
-    for (const o of book.orders) {
-      if (o.status !== STATUS.open || o.type !== ORDER_TYPES.trailing_stop || o.trailDistance === null || o.stopPrice === null || o.activeFrom > t) continue;
-      const next = onTick(o.side === 0 ? p.price[i] + o.trailDistance : p.price[i] - o.trailDistance, spec.tickSize);
-      if (o.side === 0 ? next < o.stopPrice : next > o.stopPrice) Object.assign(o, { stopPrice: next, updatedAt: t });
-    }
     settled = mark;
   }
   if (last && q.cursor && settled > done) q.cursor.set(settled);
-  // On the tape a trailing stop has trailed print by print above; the bar's ratchet would only repeat it.
+  if (last && bar) for (const o of book.orders) if (o.status === STATUS.open && o.activeFrom <= bar.t) trailStep(o, bar, spec.tickSize, bar.t + MINUTE);
   return fills;
 }

@@ -283,9 +283,7 @@ by print with the prints into its side; a stop at its price, or the print's when
 Every call settles the tape up to the replay clock first (the prints of the minute in progress so far are history, a
 per-contract cursor in the run's state keeps each print settled once): an order modified or cancelled at :30 finds what
 the prints before :30 did (a stop hit at :10 is filled at :10 at its old price; the modify answers that no working order
-is there), and the prints after :30 meet the new terms; the minute's close settles the rest. A trailing stop trails print by
-print at its distance (a buy stop follows the low down, a sell the high up), never loosening, so a buy trailing stop
-placed as an entry fills once price has turned its distance off the extreme: the confirmation at tick level. A market order (an entry,
+is there), and the prints after :30 meet the new terms; the minute's close settles the rest. A market order (an entry,
 `close_position`, `partial_close_position`) fills at the last print at or before the moment plus slippage, stamped at
 the moment (the minute's open only before its first print). The days with a tape are listed in the manifest
 (`tape.days`), and only those are read, so a run pinned to a manifest fills one way. Without a tape (not built, stale, a CSV series, a
