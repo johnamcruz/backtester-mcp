@@ -376,8 +376,8 @@ describe("the tape's print mark (minute x MARK_STRIDE + index) never collides", 
   });
 });
 
-describe("an over-stride minute names the stops it leaves open (the bar rule can be less strict than the tape)", () => {
-  it("a stop live in the minute that the bar rule leaves open is named in a warning; a filled one is not", async () => {
+describe("an over-stride minute names the stops at risk: made live inside it, at a price inside its bar", () => {
+  it("only a stop whose activeFrom falls inside the minute and whose price lies within the bar's range is named", async () => {
     const { settleTape, MARK_STRIDE } = await import("../src/fills.js");
     const { vi } = await import("vitest");
     const minute = Date.parse("2024-03-08T14:40:00Z");
@@ -385,17 +385,25 @@ describe("an over-stride minute names the stops it leaves open (the bar rule can
     const p = { t: new Float64Array(n).fill(minute + 1), price: new Float64Array(n).fill(18000), size: new Float64Array(n).fill(1), side: new Int8Array(n).fill(1) };
     const spec = { tickSize: 0.25, tickValue: 0.5, slippageTicks: 0, feePerSide: 0 } as any;
     const ids = { order: () => 500, position: () => 1 } as any;
-    const stop = (id: number, side: number, stopPrice: number) => ({ id, side, type: 4, size: 1, limitPrice: null, stopPrice, trailDistance: null, status: 1, placedAt: minute - 60000, activeFrom: minute - 60000, updatedAt: minute - 60000, role: "order", parentId: null, stopLossBracket: null, takeProfitBracket: null, fillVolume: 0, filledPrice: null, customTag: null } as any);
-    // A sell stop at 17999.75 (a tick under the bar's low 18000: open) and one at 18000.5 (the bar reached it: filled).
-    const book = { orders: [stop(41, 1, 17999.75), stop(42, 1, 18000.5)], position: { id: null, net: 0, averagePrice: 0, openedAt: null } } as any;
+    const stop = (id: number, stopPrice: number, activeFrom: number, extra: Record<string, unknown> = {}) => ({ id, side: 1, type: 4, size: 1, limitPrice: null, stopPrice, trailDistance: null, status: 1, placedAt: activeFrom, activeFrom, updatedAt: activeFrom, role: "order", parentId: null, stopLossBracket: null, takeProfitBracket: null, fillVolume: 0, filledPrice: null, customTag: null, ...extra } as any);
+    const book = {
+      orders: [
+        stop(41, 18001, minute + 30000), // live mid-minute, inside 18000-18002: the bar rule never reads it; at risk
+        stop(42, 17990, minute + 30000), // live mid-minute, outside the range: not at risk
+        stop(43, 18001, minute + 90000), // live only from the next minute: not this minute's
+        stop(44, 17990, minute - 60000, { type: 5, trailDistance: 1 }), // older; the bar's trail moves it to 18001: not made in the minute
+        stop(45, 18000.5, minute - 60000), // older, inside the range: the bar rule fills it
+      ],
+      position: { id: null, net: 0, averagePrice: 0, openedAt: null },
+    } as any;
     const q = { tickSize: 0.25, volumeAt: () => 0, cursor: { get: () => -Infinity, set: () => {} } } as any;
     const warn = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     try {
       settleTape(book, minute, Infinity, spec, ids, {}, true, q, p, { t: minute, o: 18001, h: 18002, l: 18000, c: 18001 });
-      expect(book.orders.map((o: any) => o.status)).toEqual([1, 2]);
-      const said = warn.mock.calls.map((c) => String(c[0]));
-      expect(said.some((x) => /order 41 \(stop 17999.75\) survived the over-stride minute at 2024-03-08T14:40:00.000Z on the bar rule/.test(x))).toBe(true);
-      expect(said.some((x) => /order 42 /.test(x))).toBe(false);
+      expect(book.orders.map((o: any) => [o.id, o.status, o.stopPrice])).toEqual([[41, 1, 18001], [42, 1, 17990], [43, 1, 18001], [44, 1, 18001], [45, 2, 18000.5]]);
+      const named = warn.mock.calls.map((c) => String(c[0])).filter((x) => /survived the over-stride minute/.test(x));
+      expect(named.length).toBe(1);
+      expect(named[0]).toMatch(/order 41 \(stop 18001\) survived the over-stride minute at 2024-03-08T14:40:00.000Z/);
     } finally {
       warn.mockRestore();
     }

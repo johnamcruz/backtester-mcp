@@ -599,11 +599,15 @@ export function settleTape(book: Book, minute: number, upTo: number, spec: FillS
   if (overStride(minute, p.t.length)) {
     if (!bar) return [];
     const fills = closeByBar(book, bar, spec, ids, hooks, last, q);
-    // The bar rule can be less strict than the tape for a stop (a leg made inside the minute is checked from the bar's
-    // range, never from the prints after it): a stop live in the minute that it leaves open is named, once per pass.
+    // The bar rule can be less strict than the tape here for one kind of stop: one made live inside the minute (placed
+    // or modified at a moment within it). The bar rule reads only orders live from the bar's open, so it never judges
+    // that stop on this bar, while the tape would have read the prints after it. Bracket legs from a fill inside the
+    // minute are judged too, pessimistically, on the whole bar. So a stop made live in the minute at a price inside the
+    // bar's range is the one at risk, and it is named (the last pass only).
     if (last) {
       for (const o of book.orders) {
-        if (o.status !== STATUS.open || !isStopType(o.type) || o.activeFrom >= bar.t + MINUTE) continue;
+        if (o.status !== STATUS.open || !isStopType(o.type) || o.activeFrom < bar.t || o.activeFrom >= bar.t + MINUTE) continue;
+        if (o.stopPrice === null || o.stopPrice < bar.l || o.stopPrice > bar.h) continue;
         process.stderr.write(`[backtester-fills] order ${o.id} (stop ${o.stopPrice}) survived the over-stride minute at ${new Date(minute).toISOString()} on the bar rule; its prints were not read, so the tape might have filled it\n`);
       }
     }
