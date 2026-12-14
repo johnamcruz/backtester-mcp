@@ -3,9 +3,9 @@ import { dirname } from "node:path";
 import { aggregate, BarStore, MINUTE, type AggUnit, type BarSeries, type OutBar } from "./bars.js";
 import { addDays, etDate, etDayBounds, parseMonthCode, tradingDayStartEt, type EtDate } from "./calendar.js";
 import { readNow } from "./clock.js";
-import type { Config, MarketFill } from "./config.js";
+import type { Config, FillModel, MarketFill } from "./config.js";
 import { ORDER_TYPES } from "./enums.js";
-import { FLOW_TICK } from "./flowstore.js";
+import { FLOW_FORMAT, FLOW_TICK } from "./flowstore.js";
 import { COMPLETE, flowBars, flowRange, flowSourceContract, plainFlow, sessionReadFrom, spanMinutes, type BarWithFlow } from "./flowtools.js";
 import {
   STATUS,
@@ -31,6 +31,8 @@ import {
   exposureAfter,
   type SimOrder,
   type SimPosition,
+  type QueueModel,
+  settleTape,
 } from "./fills.js";
 import { roundTrips, type FillInfo, type RoundTrip } from "./metrics.js";
 import type { Trade } from "./performance.js";
@@ -213,6 +215,8 @@ interface State {
   trades: Trade[];
   /** The fill and account settings the run was created with; every process on the run must match them. */
   settings?: RunSettings;
+  /** BACKTESTER_FILL_MODEL "queue": per contract, the tape's last settled print (fills.ts QueueModel.cursor). */
+  tapeMarks?: Record<string, number>;
 }
 
 interface RunSettings {
@@ -223,6 +227,8 @@ interface RunSettings {
   feesMini: number;
   /** Missing in runs created before it was pinned: those filled market orders at the next bar ("next-bar"). */
   marketFill: MarketFill;
+  /** Missing in runs created before it was pinned: those filled resting limits on a touch ("touch"). */
+  fillModel?: FillModel;
   /** The data source the run started on, pinned at its first call (runs created before it: the CSV series). */
   data?: DataPin;
 }
@@ -271,6 +277,8 @@ export interface PlaceRequest {
   customTag: string | null;
   stopLossBracket: BracketSpec | null;
   takeProfitBracket: BracketSpec | null;
+  /** BACKTESTER_FILL_MODEL "queue", a limit: the size resting ahead of it at placement (queueFor), null unknown. */
+  queueAhead?: number | null;
 }
 
 export interface ModifyRequest {
@@ -285,6 +293,8 @@ export interface ModifyRequest {
    * size increase is refused here (fail closed), a cut is taken (it only reduces risk).
    */
   noGrowth?: boolean;
+  /** BACKTESTER_FILL_MODEL "queue", a new limitPrice: the size resting ahead at the new price now (the queue restarts). */
+  queueAhead?: number | null;
 }
 
 export interface BarsRequest {
@@ -459,6 +469,7 @@ export class ReplayExchange {
       feesMicro: c.feesMicro,
       feesMini: c.feesMini,
       marketFill: c.marketFill,
+      fillModel: c.fillModel,
     };
   }
 
@@ -517,12 +528,16 @@ export class ReplayExchange {
 
   private checkRunSettings(state: State): void {
     const mine = this.settings();
-    state.settings = state.settings ? { ...state.settings, marketFill: state.settings.marketFill ?? "next-bar" } : { ...mine, marketFill: "next-bar" };
+    state.settings = state.settings
+      ? { ...state.settings, marketFill: state.settings.marketFill ?? "next-bar", fillModel: state.settings.fillModel ?? "touch" }
+      : { ...mine, marketFill: "next-bar", fillModel: "touch" };
     const diff = (Object.keys(mine) as Array<keyof RunSettings>).filter((k) => k !== "data" && state.settings?.[k] !== mine[k]);
     if (diff.length) {
       const hint = diff.includes("marketFill")
         ? ` To continue this run, set BACKTESTER_MARKET_FILL=${state.settings.marketFill} (runs created before market orders filled at the replay moment keep next-bar).`
-        : "";
+        : diff.includes("fillModel")
+          ? ` To continue this run, set BACKTESTER_FILL_MODEL=${state.settings.fillModel} (runs created before the setting fill resting limits on a touch).`
+          : "";
       throw new ReplayError(
         `This process's settings differ from run ${this.config.runId}'s (${diff.map((k) => `${k} ${mine[k]} vs ${state.settings?.[k]}`).join(", ")}). ` +
           "Use the run's settings, or a new BACKTESTER_RUN_ID." +
@@ -739,6 +754,54 @@ export class ReplayExchange {
     return { accountId: state.accountId, contractId, at: iso(at), closed, cancelled, result };
   }
 
+  /**
+   * BACKTESTER_FILL_MODEL "queue": closeBar's queue model for contract `c` (fills.ts#queueFills). The volume that trades a
+   * resting order's queue in a minute is the derived store's per-minute volume at its price on its side (a buy: the
+   * sell-aggressor prints; the store keeps no volume for the few prints it can't side, so the queue is traded no faster
+   * than it was); a CSV series or a
+   * minute the store has no flow for gives none (a resting limit then fills only through its price). Null under "touch".
+   */
+  private queueModel(c: ContractSpec, cutoff: number, state: State | null = null, contractId: string | null = null): QueueModel | null {
+    if (this.config.fillModel !== "queue") return null;
+    const run = this.run;
+    const code = c.expiry;
+    // Per minute: price -> [bid-side volume (sell aggressor), ask-side volume (buy aggressor)].
+    const byMinute = new Map<number, Map<number, [number, number]> | null>();
+    const volumeAt = (minute: number, price: number, side: Side): number | null => {
+      if (!run || !code) return null;
+      if (!byMinute.has(minute)) {
+        const r = run.flowRecords(c.dataRoot, code, minute, minute, cutoff);
+        const rec = r?.byMinute.get(minute);
+        byMinute.set(minute, rec && Array.isArray(rec.vap) ? new Map(rec.vap.map(([p, bidVol, askVol]) => [p, [bidVol, askVol]])) : null);
+      }
+      const at = byMinute.get(minute);
+      if (!at) return null;
+      const v = at.get(price);
+      // A buy rests on the bid: sellers hitting it trade its queue; a sell rests on the offer: buyers lifting it.
+      return v ? (side === 0 ? v[0] : v[1]) : 0;
+    };
+    // The minute's prints from the day's trade tape: the minute settles print by print (fills.ts#closeOnTape); none: the bar rule.
+    const printsIn = (minute: number) => (run && code ? run.printsIn(c.dataRoot, code, minute) : null);
+    const cursor = state && contractId ? { get: () => state.tapeMarks?.[contractId] ?? -Infinity, set: (mark: number) => { (state.tapeMarks ??= {})[contractId] = mark; } } : undefined;
+    return { tickSize: c.tickSize, volumeAt, printsIn, cursor };
+  }
+
+  /**
+   * BACKTESTER_FILL_MODEL "queue": the size resting ahead of a limit placed now at `price` on `side` of `contractId`
+   * (store.ts#queueAt, the book of the contract's data root on the clock's ET day), or null (unknown: "touch", a CSV
+   * series, no order-book data, or the book didn't show the price). Read before place/modify, outside the lock.
+   */
+  async queueFor(contractId: string, side: Side, price: number | null): Promise<number | null> {
+    const c = specOf(contractId);
+    if (this.config.fillModel !== "queue" || !c || !c.expiry || price === null || !this.derived) return null;
+    const t = this.clock().getTime();
+    try {
+      return await this.derived.queueAt(c.dataRoot, etDate(t), t, side, price);
+    } catch {
+      return null;
+    }
+  }
+
   /** Process the bar events in (from, cutoff]: opens of bars after `from`, closes of bars closed by `cutoff`. */
   private syncBars(state: State, from: number, cutoff: number): void {
     const contracts = [...new Set(state.orders.filter((o) => o.status === STATUS.open).map((o) => o.contractId))].sort();
@@ -748,7 +811,7 @@ export class ReplayExchange {
       const c = specOf(contractId);
       if (!c || !this.hasData(c)) return [];
       const s = this.data(c);
-      return [{ contractId, s, fs: this.spec(c), book: this.book(state, contractId), i: s.lowerBound(from - MINUTE + 1) }];
+      return [{ contractId, s, fs: this.spec(c), book: this.book(state, contractId), i: s.lowerBound(from - MINUTE + 1), q: this.queueModel(c, cutoff, state, contractId) }];
     });
     const ids = this.ids(state);
     const active = (k: (typeof curs)[number]) => k.i < k.s.length && k.s.t[k.i] <= cutoff && k.book.orders.some((o) => o.status === STATUS.open);
@@ -767,8 +830,16 @@ export class ReplayExchange {
         for (const k of group) fn(k, this.hooks(state, k.contractId), true);
       };
       if (t > from) pass((k, h) => openBar(k.book, k.s.bar(k.i), k.fs, ids, h));
-      if (t + MINUTE <= cutoff) pass((k, h, last) => closeBar(k.book, k.s.bar(k.i), k.fs, ids, h, last));
+      if (t + MINUTE <= cutoff) pass((k, h, last) => closeBar(k.book, k.s.bar(k.i), k.fs, ids, h, last, k.q));
       for (const k of group) k.i++;
+    }
+    // The tape: the minute in progress at the cutoff is settled up to the clock (its prints so far are history), so an
+    // order modified or cancelled now finds what those prints did, as live. Its close settles the rest of the minute.
+    const partial = Math.floor(cutoff / MINUTE) * MINUTE;
+    const due = curs.filter((k) => k.q?.printsIn && partial < cutoff && partial + MINUTE > cutoff && k.book.orders.some((o) => o.status === STATUS.open));
+    const at = due.map((k) => ({ k, p: (k.q as QueueModel).printsIn?.(partial) ?? null })).filter((x) => x.p && x.p.t.length);
+    for (const last of [false, true]) {
+      for (const { k, p } of at) settleTape(k.book, partial, cutoff, k.fs, ids, { ...this.hooks(state, k.contractId), ...(last ? {} : { deferOpening: true }) }, last, k.q as QueueModel, p as NonNullable<typeof p>);
     }
     for (const k of curs) this.adopt(state, k.book, k.contractId);
   }
@@ -873,6 +944,11 @@ export class ReplayExchange {
       reduceOnly: o.role !== "order",
       // Extra field: cancelled, or a close made, by the server when the data left the contract.
       ...(o.rollSettlement ? { rollSettlement: true } : {}),
+      // Extra fields (BACKTESTER_FILL_MODEL "queue", a resting limit): the size that rested ahead of it when placed (null:
+      // unknown, it fills only through its price), and how it filled: "through" (traded through by a tick) or "queue".
+      ...(o.queueAhead !== undefined ? { queueAhead: o.queueAhead } : {}),
+      ...(o.fillModel ? { fillModel: o.fillModel } : {}),
+      ...(o.fillStamp ? { fillStamp: o.fillStamp } : {}),
       // The interface's `bracket`, exactly as projectx-mcp sets it (its enums.ts bracketOf): a stop-type
       // (4) order carrying the platform's stop-leg tag (ending "-SL") is marked. Here that is a stop leg
       // (whose tag this server leaves null), or any stop whose own customTag ends "-SL", as live marks it.
@@ -1007,6 +1083,20 @@ export class ReplayExchange {
    * The run's data source as the model may see it: nothing about the store's contents after the
    * replay clock (no last bars, counts, gaps or later contracts).
    */
+  /**
+   * Why this server can't serve the store's order flow, or null: the store's manifest states another flow format than
+   * this build's FLOW_FORMAT (an old build against a rebuilt store, or the reverse). Its flow would read as
+   * null, so it is refused instead (barsWithFlow throws; get_server_config fails while order flow is on).
+   */
+  flowFormatError(): string | null {
+    const m = this.derived?.manifest(STORE_ROOT) ?? null;
+    if (!m) return null;
+    // A store built without order flow (no flow section) is its own case: get_bars says so in its note.
+    const flow = (m as { flow?: { format?: unknown } }).flow;
+    if (!flow || flow.format === FLOW_FORMAT) return null;
+    return `the store's flow format ${String(flow.format)} differs from this server's FLOW_FORMAT ${FLOW_FORMAT}: its order flow would read as null, so it is refused; rebuild the server or the store (${REBUILD_HINT})`;
+  }
+
   storeInfo() {
     const refused = this.derived?.refusal(STORE_ROOT) ?? null;
     if (refused) return { [STORE_ROOT]: { usable: false, refused, fix: REBUILD_HINT } };
@@ -1073,6 +1163,8 @@ export class ReplayExchange {
    * flow, every bar gets empty flow and `orderFlow.note` says why.
    */
   barsWithFlow(req: BarsRequest, windows: number[]): { bars: Array<BarWithFlow<OutBar>>; orderFlow: Record<string, unknown> } {
+    const formatError = this.flowFormatError();
+    if (formatError) throw new Error(formatError);
     return this.barsOf(req, (bars, c, cutoff) => {
       const source = flowSourceContract(req.contractId);
       const largePrint = this.config.flowLargePrint;
@@ -1216,7 +1308,10 @@ export class ReplayExchange {
     const book = this.book(state, contractId);
     const o = book.orders.find((x) => x.id === orderId && x.status === STATUS.open);
     if (!o) return;
-    const fill = fillOnArrival(book, o, s.o[index], now.getTime(), this.spec(c), this.ids(state), this.hooks(state, contractId));
+    // Queue model with the day's tape: the market at the moment is the last print at or before it, not the minute's open.
+    const last = this.config.fillModel === "queue" && this.run && c.expiry ? this.run.lastPrint(c.dataRoot, c.expiry, now.getTime(), s.t[index]) : null;
+    const fill = fillOnArrival(book, o, last ?? s.o[index], now.getTime(), this.spec(c), this.ids(state), this.hooks(state, contractId));
+    if (fill && last !== null) (o as StoredOrder).fillStamp = "trade";
     if (fill) (o as StoredOrder).arrival = true;
     this.adopt(state, book, contractId);
   }
@@ -1352,6 +1447,7 @@ export class ReplayExchange {
         filledPrice: null,
         customTag: req.customTag,
       };
+      if (this.config.fillModel === "queue" && isLimitType(req.type)) Object.assign(order, { queueAhead: req.queueAhead ?? null, queueTraded: 0 });
       order.customTag ??= this.freeTag(state, order.id);
       if (stopPrice !== null) order.stopAt = [[t, stopPrice, state.nextTradeId]];
       state.orders.push(order);
@@ -1400,6 +1496,12 @@ export class ReplayExchange {
       const patch: Partial<SimOrder> = {};
       if (req.size !== null) patch.size = req.size;
       if (req.limitPrice !== null) patch.limitPrice = req.limitPrice;
+      // Queue model: a new price, or a bigger size, is a new place at the back of the queue (queueAhead read at the modify
+      // time; the old place's traded volume no longer counts), live from the modify: the bar rule counts from the next
+      // minute only (closeBar: activeFrom <= the bar's open), so the prints of the modify's own minute before it never
+      // count; on the tape, from the next print. A size cut keeps its place.
+      const requeue = (req.limitPrice !== null && req.limitPrice !== o.limitPrice) || (req.size !== null && req.size > o.size);
+      if (requeue && this.config.fillModel === "queue" && isLimitType(o.type)) Object.assign(patch, { queueAhead: req.queueAhead ?? null, queueTraded: 0, queueMinute: undefined, queueMark: undefined, activeFrom: now.getTime() });
       if (req.stopPrice !== null) patch.stopPrice = req.stopPrice;
       if (req.trailPrice !== null) {
         const last = this.lastClose(this.data(c), now);

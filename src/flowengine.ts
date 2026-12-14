@@ -91,6 +91,8 @@ export interface EngineCarry {
 export interface EngineOptions {
   /** Price grid of the book (NQ 0.25). */
   tick: number;
+  /** Called for every print with the side the engine gave it (inferred or given), in the data's order (tape.ts). */
+  onPrint?: (tUs: number, price: number, size: number, side: Side | null) => void;
   /**
    * L2 present (default true). False (an L2 gap day): the carried L2 levels are
    * dropped and the imbalance is over the touch alone, which only keeps
@@ -127,8 +129,11 @@ export class FlowEngine {
   private hiBid = -Infinity;
   private loAsk = Infinity;
 
+  private readonly onPrint: EngineOptions["onPrint"];
+
   constructor(o: EngineOptions) {
     this.tick = o.tick;
+    this.onPrint = o.onPrint;
     this.book = o.book ?? true;
     this.levels = o.levels ?? BOOK_LEVELS;
     const c = o.carry;
@@ -258,6 +263,7 @@ export class FlowEngine {
     if (this.lastTrade !== null && price !== this.lastTrade) this.lastTick = price > this.lastTrade ? 1 : -1;
     this.lastTrade = price;
     const s = side === undefined ? inferSide(price, this.before, this.lastTick) : side;
+    this.onPrint?.(t, price, size, s);
     const b = this.bucket(t / 1000);
     addPrint(b, { t: t / 1000, price, size, side: s, ...(badTimestamp ? { badTimestamp: true } : {}) });
     b.l1Events += 1;

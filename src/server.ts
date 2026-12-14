@@ -230,7 +230,11 @@ export function createServer(deps: Deps): McpServer {
     const protect = a.type === "market" && !!a.stopLossBracket && opening;
     const signed = signedBrackets(a.side, a.stopLossBracket?.ticks, a.takeProfitBracket?.ticks);
     const snap = snapPrices({ limitPrice: a.limitPrice, stopPrice: a.stopPrice, trailPrice: a.trailPrice }, a.side, specOf(a.contractId)?.tickSize ?? null);
+    // BACKTESTER_FILL_MODEL "queue": the size resting ahead of a limit at its price now, read from the book (async, so
+    // before the order goes in; null under "touch" or when unknown).
+    const queueAhead = a.type === "limit" ? await client.queueFor(a.contractId, SIDES[a.side], snap.prices.limitPrice ?? null) : null;
     const res = client.place({
+      queueAhead,
       accountId: a.accountId,
       contractId: a.contractId,
       type: ORDER_TYPES[a.type],
@@ -296,7 +300,11 @@ export function createServer(deps: Deps): McpServer {
     handler(async () => {
       const now = client.now();
       const pub = publicConfig(config);
+      // The store's flow format against this build's: with order flow on, a mismatch fails the call (never null flow in silence).
+      const flowFormatError = client.flowFormatError();
+      if (flowFormatError && config.barsOrderFlow) throw new Error(flowFormatError);
       return {
+        flowFormatError,
         ...pub,
         clock: { ...pub.clock, now: now.toISOString() },
         data: client.dataRanges(),
@@ -624,7 +632,13 @@ export function createServer(deps: Deps): McpServer {
         const tick = specOf(o!.contractId as string)?.tickSize ?? null;
         snap = snapPrices(prices, side, tick, { stopLimit: o!.type === ORDER_TYPES.stop_limit, fields: ["limitPrice", "stopPrice"] });
       }
+      // BACKTESTER_FILL_MODEL "queue": a limit moved to a new price, or grown in size, joins the back of the queue at its
+      // price now (read at the modify time); a size cut keeps its place (client.ts#modify ignores the read then).
+      const grows = a.size !== undefined && o !== undefined && a.size > (o.size as number);
+      const queuePrice = snap.prices.limitPrice ?? (grows && typeof o?.limitPrice === "number" ? (o.limitPrice as number) : undefined);
+      const queueAhead = queuePrice !== undefined && o && side ? await client.queueFor(o.contractId as string, SIDES[side], queuePrice) : null;
       const res = client.modify({
+        queueAhead,
         accountId: a.accountId,
         orderId: a.orderId,
         size: a.size ?? null,

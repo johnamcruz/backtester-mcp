@@ -4,8 +4,9 @@ import { dirname, join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { BarSeries, MINUTE } from "./bars.js";
 import { etDate, etDayBounds, sessionsOf, type EtDate } from "./calendar.js";
-import { EMPTY_QUOTE, normalizeL1, normalizeL2, type DepthEvent, type MinuteBars, type QuoteEvent, type QuoteState, type TradeEvent } from "./events.js";
+import { EMPTY_QUOTE, normalizeL1, normalizeL2, queueAhead, type DepthEvent, type MinuteBars, type QuoteEvent, type QuoteState, type TradeEvent } from "./events.js";
 import { ParquetFile } from "./parquet.js";
+import { firstAt, readTape, type Tape } from "./tape.js";
 import { FLOW_FORMAT, flowRecords, readFlowDay, type FlowDay, type FlowSummary } from "./flowstore.js";
 import { quarantineHashOf, type Conflict, type MinuteRun, type Outside, type Quarantined } from "./dayassign.js";
 import type { MinuteRecord } from "./orderflow.js";
@@ -109,6 +110,8 @@ export interface Manifest {
   contracts: Record<string, { first: string; last: string; bars: number; days: EtDate[] }>;
   /** The order flow built (flowstore.ts): its format and the days whose flow is current. Absent: none built. */
   flow?: FlowSummary;
+  /** The days with a current trade tape (tape.ts; BACKTESTER_FILL_MODEL "queue" fills at trade time on these only). */
+  tape?: { format: number; days: EtDate[] };
 }
 
 export const storeDir = (dataDir: string, root: string) => join(dataDir, "derived", root);
@@ -211,6 +214,8 @@ export class DerivedStore {
   private readonly series = new Map<string, BarSeries>();
   private readonly flowDays = new Map<string, FlowDay | null>();
   private readonly fallbacks = new Map<string, PriceFallback | null>();
+  /** One decoded trade tape per root (the day the fill loop is on): "root.date" -> the tape and the day's contract. */
+  private readonly tapes = new Map<string, { key: string; tape: Tape | null; contract: string | null }>();
 
   constructor(
     private readonly dataDir: string,
@@ -542,7 +547,83 @@ export class DerivedStore {
     }
     return out;
   }
+
+  /**
+   * The prints of contract month `code` of `root` in the minute opening at `minute` (UTC ms), from the day's trade tape
+   * (tape.ts), or null: no tape for that ET day (not built, stale, a day without L1), or the day's data is another
+   * contract (the tape is the front month's). One decoded day is held per root.
+   */
+  printsIn(root: string, code: string, minute: number): { t: Float64Array; price: Float64Array; size: Uint32Array; side: Int8Array } | null {
+    const date = etDate(minute);
+    const key = `${root}.${date}`;
+    let held = this.tapes.get(root);
+    if (!held || held.key !== key) {
+      const day = readDay(this.dataDir, root, date);
+      const tape = day && day.l1 ? readTape(this.dataDir, root, date, { file: day.l1.file, rowGroup: day.l1.rowGroup, rows: day.l1.rows }) : null;
+      held = { key, tape, contract: day ? day.contract : null };
+      this.tapes.set(root, held);
+    }
+    const { tape, contract } = held;
+    // Only the days the manifest lists (built with a current tape): a run pinned to the manifest fills the same way.
+    const listed = this.manifest(root)?.tape?.days ?? [];
+    if (!tape || contract !== code || !listed.includes(date)) return null;
+    const a = firstAt(tape, minute);
+    const b = firstAt(tape, minute + 60000);
+    return { t: tape.t.subarray(a, b), price: tape.price.subarray(a, b), size: tape.size.subarray(a, b), side: tape.side.subarray(a, b) };
+  }
+
+  /**
+   * The last print of contract `code` strictly before `t` (UTC ms), from the tape: the market at that moment. Searched in
+   * the minute that opened at `minute` (the minute holding `t`) and then back, minute by minute, over at most
+   * LAST_PRINT_LOOKBACK_MINUTES earlier minutes of the same ET day (one decoded tape day is held per root), so a moment on
+   * a minute boundary reads the minute before, never the open of the minute after it. Null without a tape (as printsIn)
+   * or with no print in the look-back: the bar's open is then the price.
+   */
+  lastPrint(root: string, code: string, t: number, minute: number): number | null {
+    const date = etDate(minute);
+    for (let k = 0; k <= LAST_PRINT_LOOKBACK_MINUTES; k++) {
+      const m = minute - k * 60000;
+      if (etDate(m) !== date) break;
+      const p = this.printsIn(root, code, m);
+      if (!p) return null;
+      let last = -1;
+      for (let i = 0; i < p.t.length && p.t[i] < t; i++) last = i;
+      if (last >= 0) return p.price[last];
+    }
+    return null;
+  }
+
+  /**
+   * The size resting ahead of a limit order placed at `t` (UTC ms) at `price` on `side` of `root`'s book on ET day
+   * `date` (events.ts#queueAhead), from the L1 quotes and L2 changes in the QUEUE_WINDOW_MS before `t` (the quote state
+   * rebuilt from the window's first quotes). Null when the day has no order-book data or the book doesn't show the price.
+   */
+  async queueAt(root: string, date: EtDate, t: number, side: 0 | 1, price: number): Promise<number | null> {
+    const m = this.manifest(root);
+    const day = readDay(this.dataDir, root, date);
+    if (!m || !day || !day.l1) return null;
+    const src = this.sourceDir ?? m.source;
+    const from = t - QUEUE_WINDOW_MS;
+    const minute = (x: number) => Math.floor(x / 60000) * 60000;
+    const inWindow: Array<[number, number]> = day.sessions.map(([a, b]) => [Math.max(a, from), Math.min(b, t)] as [number, number]).filter(([a, b]) => a < b);
+    if (!inWindow.length) return null;
+    const f1 = await ParquetFile.open(join(src, day.l1.file));
+    const c1 = await f1.read(day.l1.rowGroup, L1_COLUMNS, rowAt(day.l1.index, minute(from), day.l1.rows), rowAt(day.l1.index, minute(t) + 60000, day.l1.rows));
+    const quote = normalizeL1(c1, inWindow, EMPTY_QUOTE, { quotes: false }).end;
+    let depth: DepthEvent[] = [];
+    if (day.l2) {
+      const f2 = await ParquetFile.open(join(src, day.l2.file));
+      const c2 = await f2.read(day.l2.rowGroup, L2_COLUMNS, rowAt(day.l2.index, minute(from), day.l2.rows), rowAt(day.l2.index, minute(t) + 60000, day.l2.rows));
+      depth = normalizeL2(c2, inWindow);
+    }
+    return queueAhead(quote, depth, side, price);
+  }
 }
+
+/** How far back queueAt reads the book before an order: the quote state and the L2 levels last changed in it. */
+export const QUEUE_WINDOW_MS = 5 * 60000;
+/** How many minutes before the moment's own lastPrint searches for the last print (a quiet market's last trade). */
+export const LAST_PRINT_LOOKBACK_MINUTES = 5;
 
 /** The first row of the first indexed minute at or after `minute` (ms), or `total` when none is. */
 export function rowAt(index: Array<[number, number]>, minute: number, total: number): number {

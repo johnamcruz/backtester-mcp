@@ -324,3 +324,88 @@ describe("fills on arrival (marketFill now)", () => {
     expect(s.status).toBe(STATUS.open);
   });
 });
+
+describe("the tape's print mark (minute x MARK_STRIDE + index) never collides", () => {
+  // A minute of more prints than the stride can't be marked without colliding with the next minute's marks: it settles by
+  // the bar rule instead (stamped at the bar's close, marked "bar-close"), with a warning; the run goes on.
+  const minute = Date.parse("2024-03-07T14:32:00Z");
+  const prints = (n: number, price = 18000) => ({ t: new Float64Array(n).fill(minute + 1), price: new Float64Array(n).fill(price), size: new Float64Array(n).fill(1), side: new Int8Array(n).fill(1) });
+  const spec = { tickSize: 0.25, tickValue: 0.5, slippageTicks: 0, feePerSide: 0 } as any;
+  const ids = () => { let n = 100; return { order: () => n++, position: () => 1 } as any; };
+  const limit = (id: number, limitPrice: number) => ({ id, side: 0, type: 1, size: 1, limitPrice, stopPrice: null, trailDistance: null, status: 1, placedAt: minute - 60000, activeFrom: minute - 60000, updatedAt: minute - 60000, role: "order", parentId: null, stopLossBracket: null, takeProfitBracket: null, fillVolume: 0, filledPrice: null, customTag: null } as any);
+  const book = () => ({ orders: [limit(1, 18000.5), limit(2, 17990)], position: { id: null, net: 0, averagePrice: 0, openedAt: null } } as any);
+  const q = (marks: number[]) => ({ tickSize: 0.25, volumeAt: () => 0, cursor: { get: () => -Infinity, set: (m: number) => { marks.push(m); } } } as any);
+  const bar = { t: minute, o: 18001, h: 18002, l: 18000, c: 18001 };
+
+  it("up to the stride, the minute settles on its prints", async () => {
+    const { settleTape, MARK_STRIDE } = await import("../src/fills.js");
+    expect(MARK_STRIDE).toBe(1e5);
+    const b = book();
+    const fills = settleTape(b, minute, Infinity, spec, ids(), {}, true, q([]), prints(MARK_STRIDE), bar);
+    expect([fills.length, b.orders[0].fillStamp, b.orders[0].updatedAt]).toEqual([1, "trade", minute + 1]);
+  });
+
+  it("past it: no throw; the bar rule settles the whole minute, stamped at its close and marked bar-close, with one warning; the cursor never moves", async () => {
+    const { settleTape, closeBar, MARK_STRIDE } = await import("../src/fills.js");
+    const { vi } = await import("vitest");
+    const warn = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const marks: number[] = [];
+      const b = book();
+      const fills = settleTape(b, minute, Infinity, spec, ids(), {}, true, q(marks), prints(MARK_STRIDE + 1), bar);
+      // The bar's low 18000 is a tick through the 18000.5 buy limit: filled at its price at the bar's close; 17990 rests.
+      expect(fills.map((x: any) => [x.price, x.time])).toEqual([[18000.5, minute + 60000]]);
+      expect([b.orders[0].status, b.orders[0].fillStamp, b.orders[1].status, marks]).toEqual([2, "bar-close", 1, []]);
+      // The same through closeBar (the minute's close), and the same result again: deterministic.
+      const b2 = book();
+      const fills2 = closeBar(b2, bar, spec, ids(), {}, true, { ...q([]), printsIn: () => prints(MARK_STRIDE + 1) });
+      expect(fills2).toEqual(fills);
+      expect(b2.orders.map((o: any) => [o.status, o.fillStamp])).toEqual(b.orders.map((o: any) => [o.status, o.fillStamp]));
+      // Settled to a clock inside the minute (no bar yet): nothing settles; the close does it by the bar rule.
+      const b3 = book();
+      expect(settleTape(b3, minute, minute + 30000, spec, ids(), {}, true, q(marks), prints(MARK_STRIDE + 1))).toEqual([]);
+      expect(b3.orders.map((o: any) => o.status)).toEqual([1, 1]);
+      const said = warn.mock.calls.map((c) => String(c[0])).filter((x) => /more than 100000 prints/.test(x));
+      expect(said.length).toBe(1);
+      expect(said[0]).toMatch(/2024-03-07T14:32:00.000Z has 100001 prints.*bar rule/);
+      // Only a stop is named when it survives: the 17990 limit left open is not.
+      expect(warn.mock.calls.some((c) => /order 2 .*survived/.test(String(c[0])))).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe("an over-stride minute names the stops at risk: made live inside it, at a price inside its bar", () => {
+  it("only a stop whose activeFrom falls inside the minute and whose price lies within the bar's range is named", async () => {
+    const { settleTape, MARK_STRIDE } = await import("../src/fills.js");
+    const { vi } = await import("vitest");
+    const minute = Date.parse("2024-03-08T14:40:00Z");
+    const n = MARK_STRIDE + 1;
+    const p = { t: new Float64Array(n).fill(minute + 1), price: new Float64Array(n).fill(18000), size: new Float64Array(n).fill(1), side: new Int8Array(n).fill(1) };
+    const spec = { tickSize: 0.25, tickValue: 0.5, slippageTicks: 0, feePerSide: 0 } as any;
+    const ids = { order: () => 500, position: () => 1 } as any;
+    const stop = (id: number, stopPrice: number, activeFrom: number, extra: Record<string, unknown> = {}) => ({ id, side: 1, type: 4, size: 1, limitPrice: null, stopPrice, trailDistance: null, status: 1, placedAt: activeFrom, activeFrom, updatedAt: activeFrom, role: "order", parentId: null, stopLossBracket: null, takeProfitBracket: null, fillVolume: 0, filledPrice: null, customTag: null, ...extra } as any);
+    const book = {
+      orders: [
+        stop(41, 18001, minute + 30000), // live mid-minute, inside 18000-18002: the bar rule never reads it; at risk
+        stop(42, 17990, minute + 30000), // live mid-minute, outside the range: not at risk
+        stop(43, 18001, minute + 90000), // live only from the next minute: not this minute's
+        stop(44, 17990, minute - 60000, { type: 5, trailDistance: 1 }), // older; the bar's trail moves it to 18001: not made in the minute
+        stop(45, 18000.5, minute - 60000), // older, inside the range: the bar rule fills it
+      ],
+      position: { id: null, net: 0, averagePrice: 0, openedAt: null },
+    } as any;
+    const q = { tickSize: 0.25, volumeAt: () => 0, cursor: { get: () => -Infinity, set: () => {} } } as any;
+    const warn = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      settleTape(book, minute, Infinity, spec, ids, {}, true, q, p, { t: minute, o: 18001, h: 18002, l: 18000, c: 18001 });
+      expect(book.orders.map((o: any) => [o.id, o.status, o.stopPrice])).toEqual([[41, 1, 18001], [42, 1, 17990], [43, 1, 18001], [44, 1, 18001], [45, 2, 18000.5]]);
+      const named = warn.mock.calls.map((c) => String(c[0])).filter((x) => /survived the over-stride minute/.test(x));
+      expect(named.length).toBe(1);
+      expect(named[0]).toMatch(/order 41 \(stop 18001\) survived the over-stride minute at 2024-03-08T14:40:00.000Z/);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});

@@ -158,6 +158,7 @@ Every option is in [.env.example](.env.example). Settings come from the environm
 | `BACKTESTER_BALANCE_SCHEDULE` | unset | Replay only: a JSON file of `{ at, balance, dayPnl }` entries the replay driver appends (a practice day that starts from an account state part way through an attempt). From each entry's time the balance is its `balance` plus later fills, and today's realized P&L (the daily loss limit, the account snapshot) counts its `dayPnl`. Re-read on every call; a missing file is no schedule, a malformed one fails the account read. Never a live setting; not shown in `get_server_config` |
 | `BACKTESTER_SLIPPAGE_TICKS` | `1` | Ticks of slippage per market and stop fill |
 | `BACKTESTER_FEES_MICRO` / `BACKTESTER_FEES_MINI` | `0.37` / `1.40` | Fees per side per contract |
+| `BACKTESTER_FILL_MODEL` | `touch` | How resting limits fill (see [Queue fills](#queue-fills-backtester_fill_modelqueue)): `touch` when a bar reaches the price, as the harness's simulated broker; `queue` only on a trade through the price by a tick, or once the volume traded at the price covers the size that rested ahead of the order plus its own size (all or nothing). Pinned per run |
 | `BACKTESTER_MARKET_FILL` | `now` | When market orders fill (see [Fills](#fills)): `now` at the replay moment they are placed, as live; `next-bar` at the next one-minute bar's open (the rule before this setting; runs created then keep it) |
 | `BACKTESTER_JOURNAL_PATH` | `<state dir>/journal.jsonl` | The journal (same JSONL format as projectx-mcp's; the harness's order gate reads it) |
 | `BACKTESTER_TRADING_ENABLED` | `false` | Order tools are refused unless `true` |
@@ -193,7 +194,7 @@ Orders are also refused (`OutsideTradingHours`) when the market is closed at the
 
 ### Runs, isolation and the lock
 
-All mutable state lives in the run's folder (`BACKTESTER_STATE_DIR`, by default `~/.backtester-mcp/runs/<BACKTESTER_RUN_ID>`): `state.json` and, unless `BACKTESTER_JOURNAL_PATH` says otherwise, `journal.jsonl`. Every process started with the same folder shares the run (the harness starts the server more than once: its gateway and its runner). Each call is one transaction: take the lock file (`state.json.lock`), read the clock and the state, sync, act, write atomically (write and rename), release. A lock older than 30 seconds is treated as left by a crashed process and removed; a caller gives up after 60 seconds. A run records its account and fill settings (account id, start balance, slippage, fees, the market fill rule) when it is created and refuses a process configured differently. A run created before the market fill rule was recorded filled market orders at the next bar's open, so it keeps `next-bar`: continue it with `BACKTESTER_MARKET_FILL=next-bar` (a process with the default `now` is refused with that hint), or start a new run. Give parallel replays different run ids or folders, and don't mix server builds from before and after the market fill rule on one run (an older build doesn't check the rule). To replay again from the start, use a new run id or delete the folder.
+All mutable state lives in the run's folder (`BACKTESTER_STATE_DIR`, by default `~/.backtester-mcp/runs/<BACKTESTER_RUN_ID>`): `state.json` and, unless `BACKTESTER_JOURNAL_PATH` says otherwise, `journal.jsonl`. Every process started with the same folder shares the run (the harness starts the server more than once: its gateway and its runner). Each call is one transaction: take the lock file (`state.json.lock`), read the clock and the state, sync, act, write atomically (write and rename), release. A lock older than 30 seconds is treated as left by a crashed process and removed; a caller gives up after 60 seconds. A run records its account and fill settings (account id, start balance, slippage, fees, the market fill rule, the fill model) when it is created and refuses a process configured differently. A run created before the market fill rule was recorded filled market orders at the next bar's open, so it keeps `next-bar`: continue it with `BACKTESTER_MARKET_FILL=next-bar` (a process with the default `now` is refused with that hint), or start a new run. Give parallel replays different run ids or folders, and don't mix server builds from before and after the market fill rule on one run (an older build doesn't check the rule). To replay again from the start, use a new run id or delete the folder.
 
 ## Guardrails the model cannot override
 
@@ -236,7 +237,7 @@ The fill engine (`src/fills.ts`) is ported from the harness's simulated broker, 
 | Market (entries, `close_position`, `partial_close_position`) | At once, at the replay moment it is placed, as a live market order fills within seconds: the open of the one-minute bar containing that moment (the price the minute in progress opened at: no tool shows it yet, since quotes and bars show closed bars only) plus `BACKTESTER_SLIPPAGE_TICKS` in the order's direction, stamped at the moment. Nothing after the moment is read: not that bar's high, low or close, nor later bars. When the moment is a bar's open this is the harness backtester's fill exactly. If no bar contains the moment (no trade in that minute), the order waits in `list_open_orders` for the next bar's open, the next price there is. With `BACKTESTER_MARKET_FILL=next-bar`: always the next bar opening at or after the moment (at once only when the clock sits exactly on a bar's open). In the session's last minute, and in the last whole minute before `BACKTESTER_END`, a market order fills (the bar contains the moment); other orders need a next bar in the same trading day and the window. |
 | `join_bid` / `join_ask` on arrival | Join the last close. When that price is marketable at the open of the bar containing the moment (a buy at or above it, a sell at or below it) they fill at once at the limit or the better open, without slippage, stamped at the moment; otherwise they rest as limits. |
 | Stop (`stop`, stop-loss legs, trailing stops) | The stop price less slippage; if the bar opens through the stop, the bar's open less slippage. |
-| Limit (`limit`, take-profit legs, `join_bid`/`join_ask`) | The limit price, or a better open. No slippage. Touch fills. |
+| Limit (`limit`, take-profit legs, `join_bid`/`join_ask`) | The limit price, or a better open. No slippage. Touch fills (`BACKTESTER_FILL_MODEL=touch`, the default); with `queue`, a reached limit also needs a trade through its price or its queue traded ([Queue fills](#queue-fills-backtester_fill_modelqueue)). |
 | Stop and target touched in one bar | The stop fills (the conservative reading). |
 | Brackets | Legs sit `ticks` from the entry's fill price (slippage included). A market entry's legs are checked from the first bar opening at or after the fill: on its fill bar when it filled at that bar's open; from the next bar when it filled inside a bar (the rest of that bar is not checked: its high or low may have come before the fill, and the part after it is unknown, so it is left out rather than guessed; a next bar that opens through a leg fills it at that open, gap rule). A filled leg cancels its sibling (OCO); all bracket legs are cancelled when the position is flat or reverses, and a leg never opens a position. An order that only reduces the position gets no legs; one that goes through flat gets legs for the new part. |
 | Limit or stop entries filled inside a bar | Their stop-loss leg is checked on the same bar too (pessimistic: the stop is assumed hit after the entry), at its own price less slippage; the take-profit leg from the next bar. Fills inside a bar are stamped at the bar's close. |
@@ -244,6 +245,87 @@ The fill engine (`src/fills.ts`) is ported from the harness's simulated broker, 
 | Modify / cancel | Take effect at once, as at a live broker (and the sim-broker's `cancel()`): a cancelled order never fills; a modified order is checked on its new terms from the bar in progress on (a bar is settled only once it closes, so the new terms apply to that whole minute, up to 59 seconds before the modify). A waiting market order can't be modified; cancel it. |
 | Trailing stop | Placed at `trailPrice` (an absolute level); after each bar the stop follows the bar's extreme at the original distance, never loosening. The harness runner trails with `modify_order` instead. |
 | P&L and fees | Ticks × tick value × size; fees per side per contract on every fill. Daily P&L resets at 17:00 CT (18:00 ET). |
+
+### Queue fills (`BACKTESTER_FILL_MODEL=queue`)
+
+A touch fill is optimistic: live, a price that is touched and turns often leaves a resting order unfilled in the queue,
+and those are exactly the trades a fade at a level is made of. With `BACKTESTER_FILL_MODEL=queue` a resting limit (an
+entry, a reducing limit, a take-profit leg) that a bar reaches fills only when:
+
+- **the bar trades through its price by at least one tick** (a buy limit: the bar's low a tick or more under it; a
+  sell: the high a tick or more over it); or
+- **the volume traded at its price covers the size resting ahead of it plus the order's own size** (FIFO:
+  `queueTraded >= queueAhead + size`). All or nothing: an order fills whole, never in part; until its own size has
+  traded too, only a trade through fills it (a size-3 buy with 5 ahead needs 8 sold into the bid, not 6). The size ahead is read from the order
+  book when the order is placed (or modified to a new price or a bigger size: it joins the back of the queue at its price,
+  read at the modify time, and counts from the modify on, so on a day without the tape the bar rule counts from the next
+  minute, never the earlier prints of the modify's own minute; a size cut keeps its place): at the best
+  bid (a buy) its size, inside the spread 0, behind it the size of the last L2 change at that price in the 5 minutes
+  before (`store.ts#queueAt`, `events.ts#queueAhead`). The data's book keeps about ten levels a side: a price deeper
+  than that (on 2024-01-23 RTH, every price 16 ticks or more under the bid), or one whose last change was a remove (it
+  may only have left the kept depth), has an unknown queue. A placement reads about 0.25 s of order-book rows. The volume at the price is the store's per-minute volume at price
+  (`get_bars` flow's), on the order's side only (a buy rests on the bid: the sell-aggressor prints at its price trade
+  the queue ahead of it; buy-aggressor prints there never do), counted over the minutes the order was live and reached
+  (each minute once), from the minute it became live (no look-back, as every resting order).
+
+What it does not know is counted against the order, never for it:
+
+- the queue is unknown (`queueAhead: null`) when the book didn't show the price (deeper than the depth the data keeps,
+  no quote on that side, a day without order-book data) and for a take-profit leg, which the server places inside a
+  fill (the book can't be read there): such an order fills only through its price;
+- the per-minute volume at price counts the prints the flow engine could side; the few it can't are left out, so the
+  queue is traded no faster than it was;
+- a CSV series (no store) or a minute without flow counts no volume: only a trade through fills.
+
+**The flow format.** The store's manifest states its flow format; a server build whose `FLOW_FORMAT` differs (an old build
+against a rebuilt store, or the reverse) never serves its flow as null: it says so at startup, `get_server_config`
+reports it in `flowFormatError` (and fails while `BACKTESTER_BARS_ORDER_FLOW=true`), and `get_bars` with order flow is
+refused, naming both formats: rebuild the server or the store. A store built without order flow is not a mismatch.
+
+**Trade-time fills (the tape).** `build-store` writes each day's trade tape beside its flow file
+(`derived/NQ/tape/<date>.bin.gz`, `src/tape.ts`): every print of the day in the data's order with the side the flow
+engine inferred for it. Under `queue`, a minute whose day has a current tape for the order's contract settles print by
+print (`fills.ts#closeOnTape`): a resting order live by a print (placed or modified at or before it; a bracket leg from
+the print after the fill that made it, so a stop-loss is never filled on its entry's own print) fills at the first print
+that reaches it, stamped at that print's time (ms): a limit at its price, through by a tick or on its queue, counted print
+by print with the prints into its side; a stop at its price, or the print's when that traded through it, less slippage.
+Every call settles the tape up to the replay clock first (the prints of the minute in progress so far are history, a
+per-contract cursor in the run's state keeps each print settled once): an order modified or cancelled at :30 finds what
+the prints before :30 did (a stop hit at :10 is filled at :10 at its old price; the modify answers that no working order
+is there), and the prints after :30 meet the new terms; the minute's close settles the rest. A market order (an entry,
+`close_position`, `partial_close_position`) fills at the last print before the moment plus slippage, stamped at
+the moment: searched in the moment's minute and then back over at most 5 earlier minutes of the same day
+(`store.ts#LAST_PRINT_LOOKBACK_MINUTES`), so a moment on a minute boundary reads the minute before it; the minute's
+open only when no print is found there. The days with a tape are listed in the manifest
+(`tape.days`), and only those are read, so a run pinned to a manifest fills one way. Without a tape (not built, stale, a CSV series, a
+day without L1, another contract than the day's front), or in a minute of more than 100000 prints (`MARK_STRIDE`:
+their print marks would collide with the next minute's; logged as a warning, the run goes on), the minute settles on the
+bar's range as above, stamped at its close, and nothing of it settles before its close. For an over-stride minute that rule can be less strict than the tape for one kind of stop: a stop whose activeFrom falls inside the minute (one placed at a moment within it). The bar rule reads only orders live from the bar's open, so it never judges that stop on this bar, while the tape would have read the prints after it; a stop at a price inside the bar's range may therefore survive a minute that hit it. (Bracket legs from a fill inside the minute are judged too, pessimistically, on the whole bar. A stop modified mid-minute keeps its activeFrom, so it is judged on the bar at its new price and is not named.) Each such stop, live from inside the minute at a price inside its bar's range and still open after it, is named in a warning (`order <id> (stop <price>) survived the over-stride minute ...`). The store has never reached the stride: scanned over every one of its 1,510 tape days (2021-05 to 2025-11, the store as rebuilt on 2026-12-13), its busiest minute held 38,428 prints (2022-07-13 13:43Z, 09:43 ET), 38% of 100,000. On the real store the over-stride fallback (and only it: the bar rule for a day without a tape is reached as described above) is unreachable; it is a guard for data the store doesn't hold. The order shows which: `fillStamp` `trade` or `bar-close`; `get_server_config.fillStamp` is `trade` under
+`queue`. A store built before the tape existed needs `npm run build-store` over its months again (unchanged flow days
+are rebuilt once, for their tape); the rebuilt manifest differs, so a run started on the old store can't be resumed
+(start a new run). **A rebuild changes the manifest's hash** (the tape and its `tape.days` are part of the manifest
+every run pins): every run pinned to the store before the rebuild is refused on its next call with the reason, and
+its results can't be extended or replayed on the new store; start those runs again under a new `BACKTESTER_RUN_ID`.
+
+**Stops and server-placed legs on the tape.** Under `queue` on a day with the tape, stops (entries, stop-loss legs,
+trailing stops) trigger print by print: on the first print at or through the stop, filled at the worse of the stop and
+that print (a buy: `max(stop, print)`; a sell: `min`) plus slippage, stamped at the print. A bracket's stop leg is live
+from the print after the one that filled its entry (never on the entry's own print). A take-profit leg the server places
+inside a fill has no `queueAhead` (the book can't be read there), so it fills only on a print through its price by a
+tick, never on its queue. Trailing stops ratchet on the bar, at the minute's close, as without the tape (the harness
+trails its own stop with `modify_order`).
+
+**Limits.** Fills are all or nothing (no partial fills, above). Across contracts, a minute is settled contract by
+contract (each contract's prints in their own order), not print by print across them, so within one minute two
+contracts' fill stamps can be out of time order, and the account's daily loss sees one contract's fills of that minute
+before the other's; one contract's fills are always in order. A run trading one contract (the usual case) is not
+affected.
+
+An MNQ order reads NQ's book, prints and volume at the price (the store holds NQ only): the queue and the volume that
+trades it are in the same contract, a proxy for the micro's own. The order shows how it filled: `search_orders` adds
+`queueAhead` and, once filled, `fillModel` (`through` or `queue`) and `fillStamp`. Stops, stop-loss legs and market orders keep their rules (slippage, gap opens). A
+run records its fill model when it is created and refuses a process set otherwise (a run created before the setting
+fills on a touch).
 
 **`close_position` and partial closes.** By default a close fills when it is sent (above), so it waits only when no bar contains the moment or in a `next-bar` run; the rules below are for a waiting close. `close_position` is always taken and means "flat after everything sent before it". It fills in arrival order with the contract's other waiting market orders and flattens whatever is open when it fills, so the position ends flat even with an add waiting beside it. If something else flattens the position first, the close stays visible as an open reduce-only order on a flat contract until its bar: it then flattens an entry sent before it that reopened the position, or cancels itself. Sending it again while one waits is a no-op (success, nothing added), unless a client market order arrived after the waiting close: then the close moves after that order (the waiting one shows `cancelled`). While a close waits, new orders are checked at placement against the flat position it will leave (a sell "reducing" a long the close will remove is an opening order: limits and the daily loss apply). Arrival is when an order was placed: one placed before a close and modified after it still counts as sent before it. `partial_close_position` never closes more than is open; while a `close_position` waits it reduces what was sent after the close, and with nothing sent after it answers `OrderPending`. Closes are never cancelled by other fills: each closes what it can when it fills and cancels itself otherwise. Orders that only reduce (closes, bracket legs) carry `reduceOnly: true` (an extra field) in order results.
 
@@ -272,7 +354,7 @@ The fill engine (`src/fills.ts`) is ported from the harness's simulated broker, 
 
 **The session reads (`cvd`, `rthCvd`, `poc`, `stacked*`)** are live's definitions, anchors and null rules unchanged (projectx-mcp `docs/ORDER-FLOW-DESIGN.md`, "Bars"), ported from its `src/orderflow.ts` (`barReads`, `rthWindow`, `rthCumulativeDeltas`, `pointOfControl`, `FOOTPRINT_IMBALANCE_RATIO`) and `src/flowtools.ts#withFlow`. All are null unless the bar is `complete`; `poc` and `stacked*` are also null when a minute's per-price volume does not add up to its sided volume; sessions and the 08:30 / 15:00 CT anchors are DST-correct (`rthWindow`). The replay's equivalents of live's live-only mechanics:
 
-- **Per-price volume is stored.** Live keeps each minute's volume at price in its feed; the store's flow files now carry it too (`vap`, per minute, sided prints only; `FLOW_FORMAT` 4), so a store built before this change has no flow until `build-store` rebuilds it (the manifest's flow format is checked: `get_bars` answers with empty flow and the "build it with build-store" note, never a stale value). The tick size the `stacked*` fields need is the flow source's (NQ 0.25, `FLOW_TICK`): always known, so live's `orderFlow.tickNote` (tick not yet looked up) never appears.
+- **Per-price volume is stored.** Live keeps each minute's volume at price in its feed; the store's flow files now carry it too (`vap`, per minute, sided prints only; `FLOW_FORMAT` 4), so a store built before this change has no flow until `build-store` rebuilds it (the manifest's flow format is checked: a store of another flow format than this build's `FLOW_FORMAT` is refused, never served as null or stale flow: `get_bars` with flow fails naming both formats, and so does `get_server_config` while order flow is on; README "The flow format"). The tick size the `stacked*` fields need is the flow source's (NQ 0.25, `FLOW_TICK`): always known, so live's `orderFlow.tickNote` (tick not yet looked up) never appears.
 - **The 4-day reach is kept, with the replay clock as "now".** `cvd` and `rthCvd` are served for bars of the sessions from the one containing "now's trading-day start minus 4 days (plus 2 h for DST)" up to 2 days after now's trading-day start; other bars have them null and `orderFlow.sessionNote` says so (live's text). "Now" is the replay clock (clamped at `BACKTESTER_END`), so a run sees at each moment exactly the reach live would have had. Live's bound caps its work; here it costs nothing (the store holds every minute) and is kept so a reader sees the same nulls at the same age, as live is the reference.
 - **No 24 h history limit, no recorder, no time bound.** Live's feed keeps 24 h of minutes and reads older ones from the recorder's CSV; the store has every minute, so the session sums read straight back to the session start (at most 4 sessions) with no CSV, no truncation or read-error notes, and no 3 s budget.
 - **A minute with no L1 data is incomplete, so `cvd` is null after one.** The existing completeness rule (README "Completeness") applies to the session sums: a data-less minute in the session (rare overnight; a roll inside the session also breaks it, as the minutes before it are on the other contract month) nulls `cvd` from it to the session's end and `rthCvd` if it falls at or after 08:30 CT. Live's equivalent is a gap in the feed. **Read `rthCvd` in regular hours: session `cvd` is usually null in replay.** (Plainly: on real data the session `cvd` is null on most days.): the session's first minute (the 18:00 ET open) usually holds opening-auction prints that neither the quote rule nor the tick rule can side (the engine starts each session with an empty quote and tick sign, README "Checked against the data" choice 1), so that minute is incomplete and the session sum is unknown (March 2024: 3 of 17 checked sessions had a `cvd`; `rthCvd`, which starts at 08:30 CT, is unaffected). Live has the exchange's side flag for those prints. The owner decided to keep `cvd` honest: no side is made up for the opening print, so `cvd` stays null on those days (and `bv`/`sv`/completeness of that minute are unchanged). The regular-session sum `rthCvd` is the value to read; it is correct and non-null on every complete RTH bar.
@@ -430,7 +512,7 @@ Register it as a broker in `~/.futures-trading-harness/brokers.json` (an entry l
       "env": [
         "BACKTESTER_DATA_DIR", "BACKTESTER_CLOCK_FILE", "BACKTESTER_NOW", "BACKTESTER_START", "BACKTESTER_END",
         "BACKTESTER_RUN_ID", "BACKTESTER_STATE_DIR", "BACKTESTER_ACCOUNT_ID", "BACKTESTER_ACCOUNT_NAME",
-        "BACKTESTER_START_BALANCE", "BACKTESTER_SLIPPAGE_TICKS", "BACKTESTER_FEES_MICRO", "BACKTESTER_FEES_MINI", "BACKTESTER_MARKET_FILL",
+        "BACKTESTER_START_BALANCE", "BACKTESTER_SLIPPAGE_TICKS", "BACKTESTER_FEES_MICRO", "BACKTESTER_FEES_MINI", "BACKTESTER_MARKET_FILL", "BACKTESTER_FILL_MODEL",
         "BACKTESTER_TRADING_ENABLED", "BACKTESTER_ALLOWED_ACCOUNT_IDS", "BACKTESTER_ALLOWED_SYMBOLS",
         "BACKTESTER_MAX_ORDER_SIZE", "BACKTESTER_MAX_POSITION_SIZE", "BACKTESTER_MAX_DAILY_LOSS",
         "BACKTESTER_JOURNAL_PATH", "BACKTESTER_MCP_ENTRY"

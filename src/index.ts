@@ -24,6 +24,9 @@ async function main() {
   const { config } = deps;
   const window = `${config.start !== null ? new Date(config.start).toISOString() : "-"} .. ${config.end !== null ? new Date(config.end).toISOString() : "-"}`;
   log(`trading ${config.tradingEnabled ? "ENABLED" : "disabled (read-only)"}; run ${config.runId} (${config.stateDir}); window ${window}; data ${config.dataDir}`);
+  // An old build against a rebuilt store (or the reverse) would serve null flow: said loudly at startup.
+  const flowFormatError = deps.client.flowFormatError();
+  if (flowFormatError) log(`${config.barsOrderFlow ? "ERROR (order flow is on)" : "warning"}: ${flowFormatError}`);
 
   if (process.argv.includes("--http") || process.env.MCP_TRANSPORT === "http") {
     const port = Number(process.env.PORT ?? 8787);

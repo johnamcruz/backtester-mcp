@@ -17,6 +17,7 @@ import {
 } from "./dayassign.js";
 import { EMPTY_QUOTE, keepRow, minuteBars, minuteIndex, normalizeL1, type QuoteState } from "./events.js";
 import { buildFlowDays, flowDayPath, flowSummary } from "./flowstore.js";
+import { TAPE_FORMAT, readTape, tapePath } from "./tape.js";
 import { ParquetFile } from "./parquet.js";
 import { scheduleOf, type RollSchedule } from "./rolltable.js";
 import {
@@ -256,7 +257,7 @@ async function build(o: BuildOptions, root: string, source: string, months: stri
     const dates = [...new Set([...a1.days.keys(), ...(a2?.days.keys() ?? [])])].sort();
     // A day of this month no row group serves any more (quarantined, or now dated otherwise): its files go.
     for (const date of [...existing.keys()].filter((d) => d.startsWith(prefix) && !dates.includes(d))) {
-      for (const p of [dayPath(o.dataDir, root, date), flowDayPath(o.dataDir, root, date)]) if (existsSync(p)) unlinkSync(p);
+      for (const p of [dayPath(o.dataDir, root, date), flowDayPath(o.dataDir, root, date), tapePath(o.dataDir, root, date)]) if (existsSync(p)) unlinkSync(p);
       existing.delete(date);
       removed.push(date);
       log(`${date}: no row group serves it any more; its day file is removed`);
@@ -468,6 +469,8 @@ export function buildManifest(
   }
   gaps.minutes = missingRuns(expected, (t) => withRows.has(t));
   const flow = flowSummary(dataDir, root, days, schedule);
+  // The days with a current trade tape (the fill model "queue"'s trade-time fills read these only; hashed with the manifest).
+  const tapeDays = days.filter((d) => d.l1 && readTape(dataDir, root, d.date, { file: d.l1.file, rowGroup: d.l1.rowGroup, rows: d.l1.rows }) !== null).map((d) => d.date).sort();
   return {
     format: STORE_FORMAT,
     root,
@@ -481,6 +484,7 @@ export function buildManifest(
     assignment: assignmentOf(dataDir, root, source, months, stamp),
     contracts,
     ...(flow.days.length ? { flow } : {}),
+    ...(tapeDays.length ? { tape: { format: TAPE_FORMAT, days: tapeDays } } : {}),
   };
 }
 
