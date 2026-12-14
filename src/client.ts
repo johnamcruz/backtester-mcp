@@ -38,6 +38,8 @@ import { roundTrips, type FillInfo, type RoundTrip } from "./metrics.js";
 import type { Trade } from "./performance.js";
 import type { FlattenResult } from "./protect.js";
 import { RiskError, realizedNet, tradingDayStart } from "./risk.js";
+import { LEVEL_FLOW } from "./levelflow.js";
+import { storeLevelFlow } from "./levelstore.js";
 import { balanceAt, readSchedule, realizedToday } from "./balance.js";
 import { scheduleOf } from "./rolltable.js";
 import { DerivedStore, REBUILD_HINT, type DataGap } from "./store.js";
@@ -800,6 +802,40 @@ export class ReplayExchange {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * get_level_flow (projectx-mcp flowtools.ts, its tool): the tape and the book at `prices` from `since` to asOf =
+   * min(until, the replay cutoff), from the derived store (levelstore.ts#storeLevelFlow). Nothing after the cutoff is
+   * read. Read outside the lock (the store's reads are async), at the cutoff of a transaction. The errors are live's.
+   */
+  async levelFlow(req: { contractId: string; prices: number[]; since: string; until?: string; bandTicks: number }): Promise<Record<string, unknown>> {
+    const source = flowSourceContract(req.contractId);
+    const { now, run } = this.tx((_state, at) => ({ now: this.cutoff(at), run: this.run }));
+    const from = Date.parse(req.since);
+    const asOf = Math.min(req.until === undefined ? now : Date.parse(req.until), now);
+    if (from > asOf) throw new Error(`since ${req.since} is after the window's end ${new Date(asOf).toISOString()}.`);
+    if (asOf - from > LEVEL_FLOW.maxWindowMs) throw new Error(`The window is longer than ${LEVEL_FLOW.maxWindowMs / 60_000} minutes.`);
+    const c = specOf(source);
+    if (!c) throw new Error(`Unknown contract ${req.contractId}.`);
+    const tick = c.tickSize;
+    if (!(tick > 0)) throw new Error(`The tick size of ${source} is unknown: at-level values need it. Try again.`);
+    if (c.dataRoot !== STORE_ROOT || !c.expiry || !run) {
+      throw new Error(`No at-level history for ${source}: the tape and the book come from the derived store's NQ contract months (${expiryIdOf("NQ", "M24")} and the like).`);
+    }
+    const r = await storeLevelFlow(run, { root: STORE_ROOT, code: c.expiry, prices: req.prices, since: from, asOf, tick, bandTicks: req.bandTicks, sessionFrom: tradingDayStart(new Date(from)).getTime() });
+    return {
+      contractId: req.contractId,
+      sourceContractId: source,
+      since: new Date(from).toISOString(),
+      asOf: new Date(asOf).toISOString(),
+      tickSize: tick,
+      bandTicks: req.bandTicks,
+      complete: r.complete,
+      ...(r.reasons.length ? { note: `Incomplete: ${r.reasons.join("; ")}.` } : {}),
+      normal: r.normal,
+      levels: r.levels,
+    };
   }
 
   /** Process the bar events in (from, cutoff]: opens of bars after `from`, closes of bars closed by `cutoff`. */

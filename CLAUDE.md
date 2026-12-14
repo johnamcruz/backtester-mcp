@@ -52,6 +52,9 @@ the ProjectX REST client.
   contract reproduced from history. `src/orderflow.ts` (ported from projectx-mcp's `src/orderflow.ts`, cited by
   function), `src/flowengine.ts` (the history engine), `src/flowstore.ts` (flow files built by `build-store`, versioned
   by `FLOW_FORMAT` in the manifest; completeness and the replay-clock clamp), `src/flowtools.ts` (`get_bars`' assembly).
+- `get_level_flow` (README "Differences from projectx-mcp"): `src/levelflow.ts` (projectx-mcp's pure at-level values, ported verbatim,
+  checked against live's file with `PROJECTX_MCP_DIR`), `src/levelstore.ts` (its inputs from the trade tape and the visible book of
+  the L1/L2 store, `VisibleBook`, the warmup and history's completeness), `ReplayExchange.levelFlow` (asOf at the replay clock).
 - `src/metrics.ts`: trade metrics, pure: round trips (position episodes) from
   one contract's fills and bars, with MAE/MFE, R, bars held and exit reason,
   matching the harness backtester's `engine.js#closeTrade` fields (`r`,

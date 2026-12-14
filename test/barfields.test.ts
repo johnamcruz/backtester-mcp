@@ -54,8 +54,8 @@ const base = { BACKTESTER_DATA_DIR: "/data", BACKTESTER_NOW: "2024-03-05T15:00:0
 const at = (obj: unknown, path: string): unknown => path.split(".").reduce<any>((o, k) => (o !== null && typeof o === "object" && k in o ? o[k] : undefined), obj);
 
 describe("the bar-fields vector (copied from projectx-mcp)", () => {
-  it("is live's file byte for byte, alone in its folder, at the default threshold and one other", () => {
-    expect(readdirSync(join(import.meta.dirname, "vectors", "projectx-config")).filter((f) => f.endsWith(".json"))).toEqual(["bar-fields.json"]);
+  it("is live's file byte for byte, beside the level-fields words (test/levelflow.test.ts), at the default threshold and one other", () => {
+    expect(readdirSync(join(import.meta.dirname, "vectors", "projectx-config")).filter((f) => f.endsWith(".json")).sort()).toEqual(["bar-fields.json", "level-fields.json"]);
     expect(createHash("sha256").update(raw()).digest("hex")).toBe(VECTOR_SHA256);
     const v = load();
     expect(v.schema).toBe(VECTOR_SCHEMA);
@@ -91,8 +91,8 @@ describe("barFields", () => {
     for (const n of [0, 1, 10, 25, 1000, 123456789]) expect(barFieldProblems(barFields(n))).toEqual([]);
   });
 
-  it("sit after flow in publicConfig, as live's", () => {
-    expect(Object.keys(publicConfig(loadConfig(base))).slice(-2)).toEqual(["flow", "barFields"]);
+  it("sit after flow in publicConfig, then levelFields, as live's", () => {
+    expect(Object.keys(publicConfig(loadConfig(base))).slice(-3)).toEqual(["flow", "barFields", "levelFields"]);
   });
 
   it("the ported rules refuse what the interface refuses", () => {

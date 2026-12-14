@@ -25,13 +25,14 @@ const PROJECTX_INPUTS: Record<string, string[]> = {
   partial_close_position: ["accountId", "contractId", "size", "reason"],
   journal_add: ["kind", "text", "accountId", "contractId", "orderId", "tags"],
   journal_read: ["kind", "tag", "contractId", "since", "limit"],
+  get_level_flow: ["contractId", "prices", "since", "until", "bandTicks"],
 };
 const REQUIRED: Record<string, string[]> = {
   get_account_snapshot: ["accountId"], search_contracts: ["searchText"], get_contract: ["contractId"], get_bars: ["contractId"],
   get_quote: ["contractId"], list_open_orders: ["accountId"], search_orders: ["accountId", "startTimestamp"], list_open_positions: ["accountId"],
   search_trades: ["accountId"], get_performance: ["accountId"], place_order: ["accountId", "contractId", "side", "type", "size", "rationale"],
   modify_order: ["accountId", "orderId"], cancel_order: ["accountId", "orderId"], close_position: ["accountId", "contractId"],
-  partial_close_position: ["accountId", "contractId", "size"], journal_add: ["kind", "text"],
+  partial_close_position: ["accountId", "contractId", "size"], journal_add: ["kind", "text"], get_level_flow: ["contractId", "prices", "since"],
 };
 
 describe("tool registry", () => {
