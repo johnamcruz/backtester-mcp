@@ -599,11 +599,13 @@ export function settleTape(book: Book, minute: number, upTo: number, spec: FillS
   if (overStride(minute, p.t.length)) {
     if (!bar) return [];
     const fills = closeByBar(book, bar, spec, ids, hooks, last, q);
-    // The bar rule can be less strict than the tape here for one kind of stop: one made live inside the minute (placed
-    // or modified at a moment within it). The bar rule reads only orders live from the bar's open, so it never judges
+    // The bar rule can be less strict than the tape here for one kind of stop: one whose activeFrom falls inside the
+    // minute (placed at a moment within it). The bar rule reads only orders live from the bar's open, so it never judges
     // that stop on this bar, while the tape would have read the prints after it. Bracket legs from a fill inside the
-    // minute are judged too, pessimistically, on the whole bar. So a stop made live in the minute at a price inside the
-    // bar's range is the one at risk, and it is named (the last pass only).
+    // minute are judged too, pessimistically, on the whole bar. So a stop live from inside the minute at a price inside
+    // the bar's range is the one at risk, and it is named (the last pass only). A stop modified mid-minute keeps its
+    // activeFrom, so it is not named; its new price is judged on the bar. The store has never reached the stride (its
+    // busiest minute is 38% of it), so this is a guard for data it doesn't hold.
     if (last) {
       for (const o of book.orders) {
         if (o.status !== STATUS.open || !isStopType(o.type) || o.activeFrom < bar.t || o.activeFrom >= bar.t + MINUTE) continue;
