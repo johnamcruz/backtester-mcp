@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildStore } from "../src/storebuild.js";
 import { etDate, type EtDate } from "../src/calendar.js";
-import { LEVEL_WARMUP_MS, VisibleBook, storeLevelFlow, type LevelSource } from "../src/levelstore.js";
+import { LEVEL_ROW_CAP, LEVEL_WARMUP_MS, VisibleBook, storeLevelFlow, type LevelSource } from "../src/levelstore.js";
 import type { MinuteRecord } from "../src/orderflow.js";
 import { flat, setup, tmp, writeData } from "./helpers.js";
 import { writeSource, type L1Row, type L2Row } from "./orderbook.js";
@@ -49,7 +49,7 @@ const DATE = etDate(T);
 const SESSIONS: Array<[number, number]> = [[Date.parse("2024-03-04T23:00:00Z"), Date.parse("2024-03-05T22:00:00Z")]];
 type Print = [number, number, number, number]; // ms, price, size, side (1 buy, -1 sell, 0 none)
 
-function source(o: { l2?: boolean; contract?: string; prints?: Print[]; noTape?: number; l1?: number[][]; l2rows?: number[][] } = {}): LevelSource {
+function source(o: { l2?: boolean; contract?: string; prints?: Print[]; noTape?: number; l1?: number[][]; l2rows?: number[][]; holes?: number[] } = {}): LevelSource {
   const l1 = o.l1 ?? [
     [T - 300_000, 0, 100, 10],
     [T - 299_999, 1, 100.25, 8],
@@ -73,8 +73,18 @@ function source(o: { l2?: boolean; contract?: string; prints?: Print[]; noTape?:
   ];
   const cols = (rows: number[][], names: string[]) => Object.fromEntries(names.map((n, i) => [n, Float64Array.from(rows.map((r) => (i === 0 ? us(r[0]) : r[i])))]));
   return {
-    dayInfo: (_root: string, date: EtDate) => (date === DATE ? { sessions: SESSIONS, l2: o.l2 ?? true, contract: o.contract ?? "H24" } : null),
-    bookRows: async () => ({ l1: cols(l1, ["ts", "type", "price", "vol"]), l2: (o.l2 ?? true) ? cols(l2, ["ts", "side", "price", "vol", "depth", "act"]) : null }),
+    // Every minute of the session has L1 rows, but the listed holes.
+    dayInfo: (_root: string, date: EtDate) => {
+      if (date !== DATE) return null;
+      const l1Minutes = new Set<number>();
+      for (let m = SESSIONS[0][0]; m < SESSIONS[0][1]; m += 60_000) if (!(o.holes ?? []).includes(m)) l1Minutes.add(m);
+      return { sessions: SESSIONS, l2: o.l2 ?? true, contract: o.contract ?? "H24", l1Minutes };
+    },
+    // Only the rows of the minutes asked (a store's minute index), so reading past asOf would be visible.
+    bookRows: async (_root: string, _date: EtDate, from: number, to: number) => {
+      const inMin = (r: number[]) => r[0] >= Math.floor(from / 60_000) * 60_000 && r[0] < Math.floor(to / 60_000) * 60_000 + 60_000;
+      return { l1: cols(l1.filter(inMin), ["ts", "type", "price", "vol"]), l2: (o.l2 ?? true) ? cols(l2.filter(inMin), ["ts", "side", "price", "vol", "depth", "act"]) : null };
+    },
     printsIn: (_root: string, _code: string, minute: number) => {
       if (minute === o.noTape) return null;
       const p = prints.filter((x) => Math.floor(x[0] / 60_000) * 60_000 === minute);
@@ -123,19 +133,39 @@ describe("storeLevelFlow: the values from the tape and the visible book", () => 
     expect(await why({ l2: false })).toMatch(/no depth \(L2\) data for 2024-03-05/);
     expect(await why({ contract: "M24" })).toMatch(/another contract month \(M24\)/);
     expect(await why({ noTape: Math.floor(T / 60_000) * 60_000 })).toMatch(/no trade tape/);
-    expect(await why({ prints: [[T + 2_000, 99.75, 8, 0]] })).toMatch(/no inferred aggressor side/);
+    expect(await why({ prints: [[T + 2_000, 99.75, 8, 0]] })).toMatch(/no known aggressor side/);
+    // A minute of the window with no L1 row: a gap in the data.
+    expect((await storeLevelFlow(source(), { ...args, rowCap: 3 })).reasons.join("; ")).toMatch(/more than 3 book rows/);
+    expect(LEVEL_ROW_CAP).toBe(12_000_000);
+    expect(await why({ holes: [Math.floor(T / 60_000) * 60_000 - 60_000] })).toMatch(/a gap in the data/);
     expect(await why({}, { ...args, since: SESSIONS[0][0] - 60_000, asOf: SESSIONS[0][0] + 60_000 })).toMatch(/not inside one trading session/);
     expect(await why({ l2rows: [[T + 1_000, 0, 99.5, 7, 2, 1]] }, { ...args, prices: [99.5] })).toMatch(/changed before its size was known/);
     // The book valid only after since.
     expect(await why({ l1: [[T + 1_000, 0, 100, 1], [T + 1_001, 1, 100.25, 1]] })).toMatch(/not valid/);
   });
 
-  it("the warmup bounds what is read: the book from LEVEL_WARMUP_MS before the window", async () => {
-    let asked: [number, number] | null = null;
+  it("the warmup bounds what is read, one read per day, never past asOf; a hole in the warmup restarts the book after it", async () => {
+    const asked: Array<[number, number]> = [];
     const s = source();
-    const r = await storeLevelFlow({ ...s, bookRows: async (root, date, from, to) => ((asked = [from, to]), s.bookRows(root, date, from, to)) }, args);
-    expect(asked).toEqual([T - 30_000 - LEVEL_WARMUP_MS, T + 30_000]);
+    const r = await storeLevelFlow({ ...s, bookRows: async (root, date, from, to) => (asked.push([from, to]), s.bookRows(root, date, from, to)) }, args);
+    expect(asked).toEqual([[T - 30_000 - LEVEL_WARMUP_MS, T + 30_000]]);
     expect(r.complete).toBe(true);
+    // A hole 3 minutes before since: the book starts after it, so the touch set 5 minutes before is never seen: not valid.
+    const hole = Math.floor(T / 60_000) * 60_000 - 3 * 60_000;
+    const h = await storeLevelFlow(source({ holes: [hole] }), args);
+    expect(h.reasons.join("; ")).toMatch(/not valid/);
+    expect(h.reasons.join("; ")).not.toMatch(/gap in the data/);
+  });
+
+  it("no look-ahead: rows and prints after asOf would change every value, and none is read", async () => {
+    const after: number[][] = [[T + 30_001, 0, 99.75, 999, 1, 1], [T + 40_000, 0, 99.75, 0, 1, 2]];
+    const l2rows = [[T - 299_000, 0, 99.75, 12, 1, 0], [T + 1_000, 0, 99.75, 17, 1, 1], [T + 2_000, 0, 99.75, 9, 1, 1], [T + 3_000, 0, 99.75, 15, 1, 1], [T + 6_000, 0, 99.75, 0, 1, 2]];
+    const a = await storeLevelFlow(source({ l2rows }), args);
+    const b = await storeLevelFlow(source({ l2rows: [...l2rows, ...after], l1: [[T - 300_000, 0, 100, 10], [T - 299_999, 1, 100.25, 8], [T + 5_000, 0, 100, 4], [T + 6_000, 0, 99.75, 20], [T + 30_500, 0, 99.75, 77], [T + 31_000, 1, 99.5, 3]] }), args);
+    expect(b).toEqual(a);
+    // The same rows asked to a later asOf do change the answer (so the test can see a read past asOf).
+    const c = await storeLevelFlow(source({ l2rows: [...l2rows, ...after], l1: [[T - 300_000, 0, 100, 10], [T - 299_999, 1, 100.25, 8], [T + 5_000, 0, 100, 4], [T + 6_000, 0, 99.75, 20], [T + 30_500, 0, 99.75, 77]] }), { ...args, asOf: T + 45_000 });
+    expect(c.levels[0].restingBid).not.toBe(a.levels[0].restingBid);
   });
 });
 
@@ -177,9 +207,9 @@ describe("get_level_flow through the server and the replay clock", () => {
     const res = await w.call("get_level_flow", { contractId: "BT.MNQ.H24", prices: [18000], since: new Date(since).toISOString(), until: new Date(now + 3_600_000).toISOString() });
     expect(res.isError, res.text).toBe(false);
     const d = res.data as any;
-    expect([d.sourceContractId, d.asOf, d.tickSize, d.bandTicks]).toEqual(["BT.NQ.H24", new Date(now).toISOString(), 0.25, 2]);
+    expect([d.sourceContractId, d.asOf, d.tickSize, d.bandTicks]).toEqual(["BT.NQ.H24", new Date(now - 2_000).toISOString(), 0.25, 2]);
     expect(d.complete, d.note).toBe(true);
-    const inWin = w.prints.filter((p) => p.t >= since && p.t <= now);
+    const inWin = w.prints.filter((p) => p.t >= since && p.t <= now - 2_000);
     const sum = (f: (p: (typeof inWin)[number]) => boolean) => inWin.filter(f).reduce((s, p) => s + p.size, 0);
     const near = (p: { price: number }) => Math.abs(p.price - 18000) <= 0.5;
     expect([d.levels[0].atBuy, d.levels[0].atSell, d.levels[0].nearBuy, d.levels[0].nearSell]).toEqual([
@@ -191,7 +221,7 @@ describe("get_level_flow through the server and the replay clock", () => {
     expect(d.levels[0].atBuy + d.levels[0].atSell).toBeGreaterThan(0);
     // The same window asked later (until = the earlier clock): the same values.
     const later = await world(now + 15 * 60_000);
-    const again = (await later.call("get_level_flow", { contractId: "BT.MNQ.H24", prices: [18000], since: new Date(since).toISOString(), until: new Date(now).toISOString() })).data as any;
+    const again = (await later.call("get_level_flow", { contractId: "BT.MNQ.H24", prices: [18000], since: new Date(since).toISOString(), until: new Date(now - 2_000).toISOString() })).data as any;
     expect(again.levels).toEqual(d.levels);
     expect(again.normal).toEqual(d.normal);
   }, 60_000);
@@ -228,7 +258,7 @@ describe.skipIf(!REAL)("a real stored day (2024-03-05 RTH; skipped without the l
     const d = res.data as any;
     process.stderr.write(`real day get_level_flow at ${level} (${ms} ms): ${JSON.stringify(d)}\n`);
     expect(d.complete, d.note).toBe(true);
-    expect(Date.parse(d.asOf)).toBe(now);
+    expect(Date.parse(d.asOf)).toBe(now - 2_000);
     const e = d.levels[0];
     expect(e.nearBuy + e.nearSell).toBeGreaterThan(0);
     expect(e.restingBid + e.restingAsk).toBeGreaterThanOrEqual(0);
@@ -236,9 +266,33 @@ describe.skipIf(!REAL)("a real stored day (2024-03-05 RTH; skipped without the l
     expect(e.restingAsk).toBeLessThan(500);
     for (const k of Object.keys(e).filter((x) => x.endsWith("VsNormal"))) if (e[k] !== null) expect(Number.isFinite(e[k]), k).toBe(true);
     expect(d.normal.minutes).toBeGreaterThanOrEqual(5);
+    // Tighter: the band holds the price traded at the clock; near volume at least the volume at the price; the window's
+    // extremes bracket the band's prints; the baselines from most of the session so far.
+    expect(e.nearBuy).toBeGreaterThanOrEqual(e.atBuy);
+    expect(e.nearSell).toBeGreaterThanOrEqual(e.atSell);
+    expect(e.lowTicks).toBeLessThanOrEqual(0);
+    expect(e.highTicks).toBeGreaterThanOrEqual(0);
+    expect(e.largestPrint).toBeGreaterThanOrEqual(1);
+    expect(d.normal.volumePerMin).toBeGreaterThan(10);
+    expect(d.normal.meanPrint).toBeGreaterThanOrEqual(1);
+    expect(d.normal.restingPerLevel).toBeGreaterThan(0);
+    expect(ms).toBeLessThan(10_000);
     // The same window asked from a later clock: identical.
     const later = await setup({ dir: tmp("btm-real-"), now: now + 20 * 60_000, env: { ...env, BACKTESTER_STATE_DIR: tmp("btm-real-") } });
-    const again = (await later.call("get_level_flow", { contractId: "BT.MNQ.H24", prices: [level], since, until: new Date(now).toISOString() })).data as any;
+    const again = (await later.call("get_level_flow", { contractId: "BT.MNQ.H24", prices: [level], since, until: new Date(now - 2_000).toISOString() })).data as any;
     expect(again).toEqual(d);
+  }, 180_000);
+});
+
+describe.skipIf(!REAL)("a real data gap (2022-10-14 13:41-13:55Z: no L1 or L2 rows; skipped without the local data)", () => {
+  it("a window over the gap is incomplete, one after it (with the book rebuilt past it) complete", async () => {
+    const env = { BACKTESTER_DATA_DIR: DATA, BACKTESTER_ORDERBOOK_DIR: BOOK };
+    const over = await setup({ dir: tmp("btm-real-"), now: Date.parse("2022-10-14T14:00:00Z"), env: { ...env, BACKTESTER_STATE_DIR: tmp("btm-real-") } });
+    const a = (await over.call("get_level_flow", { contractId: "BT.NQ.Z22", prices: [11000], since: "2022-10-14T13:35:00Z" })).data as any;
+    expect(a.complete).toBe(false);
+    expect(a.note).toMatch(/a gap in the data/);
+    const after = await setup({ dir: tmp("btm-real-"), now: Date.parse("2022-10-14T14:30:00Z"), env: { ...env, BACKTESTER_STATE_DIR: tmp("btm-real-") } });
+    const b = (await after.call("get_level_flow", { contractId: "BT.NQ.Z22", prices: [11000], since: "2022-10-14T14:25:00Z" })).data as any;
+    expect(b.complete, b.note).toBe(true);
   }, 180_000);
 });

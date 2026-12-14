@@ -28,9 +28,12 @@ import type { Columns } from "./parquet.js";
 export const LEVEL_WARMUP_MS = 10 * 60_000;
 /** How far back the approach's print is searched (minutes, within the same ET day). */
 export const BEFORE_LOOKBACK_MINUTES = 60;
+/** At most this many L1 and L2 rows are read for one call (about 40 bytes a row decoded); past it the result is incomplete (deterministic, never by wall time). */
+export const LEVEL_ROW_CAP = 12_000_000;
 
 type BookSide = "bid" | "ask";
-const key = (side: BookSide, k: number) => `${side === "bid" ? "b" : "a"}${k}`;
+/** A level's key: its tick index, doubled, plus 1 for the ask side. */
+const key = (side: BookSide, k: number) => k * 2 + (side === "bid" ? 0 : 1);
 
 /**
  * The visible book (L1 touch + L2 behind it) keyed by tick index, fed in time order. Changes are emitted per exchange
@@ -44,15 +47,19 @@ export class VisibleBook {
   seenAsk = false;
   /** When both sides had first been seen (ms); null while not. */
   validFrom: number | null = null;
-  private readonly known = new Set<string>();
+  private readonly known = new Set<number>();
   private cur = -Infinity;
   /** Size of each level touched in the current group before it (undefined: not known). */
-  private pre = new Map<string, { side: BookSide; k: number; size: number | undefined }>();
+  private pre = new Map<number, { side: BookSide; k: number; size: number | undefined }>();
   readonly changes: LevelChange[] = [];
   /** Levels whose first change had no known size before it: [ms, side, tick index]. */
   readonly unknown: Array<{ t: number; side: BookSide; k: number }> = [];
 
-  constructor(private readonly tick: number) {}
+  /** `keep`: the tick indexes whose changes are recorded (the asked prices); null records every level. */
+  constructor(
+    private readonly tick: number,
+    private readonly keep: ReadonlySet<number> | null = null,
+  ) {}
 
   get valid(): boolean {
     return this.seenBid && this.seenAsk;
@@ -66,6 +73,8 @@ export class VisibleBook {
 
   /** Remember a level's size before the group's first touch of it; `zero`: it is known to be empty (a new level). */
   private note(side: BookSide, k: number, zero = false): void {
+    // Only the recorded levels need their size before (the book itself is kept for every level).
+    if (this.keep && !this.keep.has(k)) return;
     const id = key(side, k);
     if (this.pre.has(id)) return;
     const grid = side === "bid" ? this.bids : this.asks;
@@ -99,14 +108,21 @@ export class VisibleBook {
     if (this.valid && this.validFrom === null) this.validFrom = tUs / 1000;
     if (q.bid !== null) {
       const top = Math.round(q.bid / this.tick);
-      for (const k of [...this.bids.keys()]) if (k > top) this.set("bid", k, 0);
+      // No bid rests above the touch (L2 rows through it are left out), so only a falling touch clears levels: those it left.
+      const was = this.touch.bid;
+      if (was === null || was - top > 4096) {
+        for (const k of [...this.bids.keys()]) if (k > top) this.set("bid", k, 0);
+      } else for (let k = top + 1; k <= was; k++) if (this.bids.has(k)) this.set("bid", k, 0);
       // A touch above the last one is a new level (nothing rested there); else its size before is what the book knew.
       if ((q.bidSize ?? 0) > 0) this.set("bid", top, q.bidSize as number, this.touch.bid !== null && top > this.touch.bid);
       this.touch.bid = top;
     }
     if (q.ask !== null) {
       const top = Math.round(q.ask / this.tick);
-      for (const k of [...this.asks.keys()]) if (k < top) this.set("ask", k, 0);
+      const was = this.touch.ask;
+      if (was === null || top - was > 4096) {
+        for (const k of [...this.asks.keys()]) if (k < top) this.set("ask", k, 0);
+      } else for (let k = was; k < top; k++) if (this.asks.has(k)) this.set("ask", k, 0);
       if ((q.askSize ?? 0) > 0) this.set("ask", top, q.askSize as number, this.touch.ask !== null && top < this.touch.ask);
       this.touch.ask = top;
     }
@@ -137,10 +153,18 @@ export class VisibleBook {
   }
 }
 
+/** A stored day's facts: its sessions (UTC ms), whether it has L2, its contract, and the minutes its L1 has rows in. */
+export interface DayInfo {
+  sessions: Array<[number, number]>;
+  l2: boolean;
+  contract: string | null;
+  l1Minutes: ReadonlySet<number>;
+}
+
 /** What levelstore reads from the derived store (store.ts DerivedStore), so tests can give it a small one. */
 export interface LevelSource {
   /** The day's sessions (UTC ms), whether it has L2, and its contract; null: no stored day. */
-  dayInfo(root: string, date: EtDate): { sessions: Array<[number, number]>; l2: boolean; contract: string | null } | null;
+  dayInfo(root: string, date: EtDate): DayInfo | null;
   /** The day's raw L1 and L2 rows of the minutes [from, to] (columns of store.ts L1_COLUMNS, L2_COLUMNS). */
   bookRows(root: string, date: EtDate, from: number, to: number): Promise<{ l1: Columns | null; l2: Columns | null }>;
   printsIn(root: string, code: string, minute: number): { t: Float64Array; price: Float64Array; size: Uint32Array; side: Int8Array } | null;
@@ -157,6 +181,8 @@ export interface StoreLevelArgs {
   bandTicks: number;
   /** The session start of since (tradingDayStart): the baselines' first minute. */
   sessionFrom: number;
+  /** The row cap (default LEVEL_ROW_CAP). */
+  rowCap?: number;
 }
 
 const sideOf = (s: number): LevelPrint["side"] => (s === 1 ? "buy" : s === -1 ? "sell" : null);
@@ -182,22 +208,50 @@ export async function storeLevelFlow(src: LevelSource, a: StoreLevelArgs): Promi
   const reasons: string[] = [];
   const session = sessionAt(src, root, asOf);
   if (!session || start < session[0]) reasons.push("the window is not inside one trading session");
-  const warmFrom = Math.max(session ? session[0] : start, start - LEVEL_WARMUP_MS);
-  // The book: every L1 and L2 row of the days the warmup and the window touch, through asOf (never after it).
-  const book = new VisibleBook(tick);
+  const session0 = session ? session[0] : start;
+  const warmFrom = Math.max(session0, start - LEVEL_WARMUP_MS);
   const dates = [...new Set([etDate(warmFrom), etDate(asOf)])];
-  for (const date of dates) {
-    const info = src.dayInfo(root, date);
+  const infos = new Map(dates.map((d) => [d, src.dayInfo(root, d)] as const));
+  for (const [date, info] of infos) {
     if (!info || !info.l2) reasons.push(`no depth (L2) data for ${date}`);
-    if (!info) continue;
-    if (info.contract !== code) reasons.push(`the stored book of ${date} is another contract month (${info.contract ?? "none"})`);
-    const { l1, l2 } = await src.bookRows(root, date, Math.max(warmFrom, minuteOf(warmFrom)), asOf);
-    const inSession = (ms: number) => ms >= warmFrom && ms <= asOf && info.sessions.some(([x, y]) => ms >= x && ms < y);
-    let q: QuoteState = { bid: null, bidSize: null, ask: null, askSize: null };
-    let i = 0;
-    let j = 0;
+    if (info && info.contract !== code) reasons.push(`the stored book of ${date} is another contract month (${info.contract ?? "none"})`);
+  }
+  // A data hole: a minute in the session, ended by asOf, with no L1 row. In the window it makes the result incomplete;
+  // before it, the book (and the approach) start again after it.
+  const inSessions = (ms: number) => [...infos.values()].some((info) => !!info && info.sessions.some(([x, y]) => ms >= x && ms < y));
+  const hasRows = (m: number) => !!infos.get(etDate(m))?.l1Minutes.has(m);
+  const holes: number[] = [];
+  for (let m = minuteOf(warmFrom); m + MINUTE_MS <= asOf; m += MINUTE_MS) if (m >= session0 && inSessions(m) && !hasRows(m)) holes.push(m);
+  if (holes.some((m) => m + MINUTE_MS > start)) reasons.push("the store has no data for part of the window (a gap in the data)");
+  const earlier = holes.filter((m) => m + MINUTE_MS <= start);
+  const cleanFrom = earlier.length ? Math.max(warmFrom, earlier[earlier.length - 1] + MINUTE_MS) : warmFrom;
+  // The book: the L1 and L2 rows from cleanFrom through asOf (never after it), read a few minutes at a time.
+  const asked = a.prices.map((p) => Math.round(onGrid(p, tick) / tick));
+  const book = new VisibleBook(tick, new Set(asked));
+  const q: QuoteState = { bid: null, bidSize: null, ask: null, askSize: null };
+  const cap = a.rowCap ?? LEVEL_ROW_CAP;
+  let rows = 0;
+  // One read per ET day (a chunked read decodes the day's pages again for every chunk), capped in rows.
+  const readDates = [...new Set([etDate(cleanFrom), etDate(asOf)])];
+  for (const date of readDates) {
+    const info = infos.get(date) ?? src.dayInfo(root, date);
+    if (!info || rows > cap) continue;
+    const { l1, l2 } = await src.bookRows(root, date, cleanFrom, asOf);
     const n1 = l1 ? l1.ts.length : 0;
     const n2 = l2 ? l2.ts.length : 0;
+    rows += n1 + n2;
+    if (rows > cap) break;
+    // The rows used: from cleanFrom through asOf (µs), inside one of the day's sessions.
+    const lo = cleanFrom * 1000;
+    const hi = asOf * 1000;
+    const spans = info.sessions.map(([x, y]) => [x * 1000, y * 1000] as const);
+    const use = (us: number) => {
+      if (us < lo || us > hi) return false;
+      for (const [x, y] of spans) if (us >= x && us < y) return true;
+      return false;
+    };
+    let i = 0;
+    let j = 0;
     for (;;) {
       const t1 = l1 && i < n1 ? l1.ts[i] : Infinity;
       const t2 = l2 && j < n2 ? l2.ts[j] : Infinity;
@@ -206,8 +260,14 @@ export async function storeLevelFlow(src: LevelSource, a: StoreLevelArgs): Promi
       if (t1 <= t2) {
         const c = l1 as Columns;
         const k = c.type[i];
-        if (inSession(t1 / 1000) && (k === 0 || k === 1)) {
-          q = k === 0 ? { ...q, bid: c.price[i], bidSize: c.vol[i] } : { ...q, ask: c.price[i], askSize: c.vol[i] };
+        if ((k === 0 || k === 1) && use(t1)) {
+          if (k === 0) {
+            q.bid = c.price[i];
+            q.bidSize = c.vol[i];
+          } else {
+            q.ask = c.price[i];
+            q.askSize = c.vol[i];
+          }
           book.quote(t1, q);
         }
         i++;
@@ -215,16 +275,16 @@ export async function storeLevelFlow(src: LevelSource, a: StoreLevelArgs): Promi
         const c = l2 as Columns;
         const act = c.act[j];
         const side = c.side[j];
-        if (inSession(t2 / 1000) && (act === 0 || act === 1 || act === 2) && (side === 0 || side === 1)) book.level(t2, side === 0 ? "bid" : "ask", c.price[j], c.vol[j], act);
+        if ((act === 0 || act === 1 || act === 2) && (side === 0 || side === 1) && use(t2)) book.level(t2, side === 0 ? "bid" : "ask", c.price[j], c.vol[j], act);
         j++;
       }
     }
   }
   book.flush();
+  if (rows > cap) reasons.push(`the window needs more than ${cap} book rows: ask a shorter one`);
   if (book.validFrom === null || book.validFrom > since) reasons.push("the book was not valid (both sides seen) from the window's start");
-  const asked = a.prices.map((p) => Math.round(onGrid(p, tick) / tick));
-  if (book.unknown.some((u) => u.t >= since && u.t <= asOf && asked.includes(u.k))) reasons.push("an asked level changed before its size was known (outside the warmup's view)");
-  // Prints: the tape, minute by minute from start through asOf; the approach searched back from since.
+  if (book.unknown.some((u) => u.t >= since && u.t <= asOf)) reasons.push("an asked level changed before its size was known (outside the warmup's view)");
+  // Prints: the tape, minute by minute from start through asOf.
   const prints: LevelPrint[] = [];
   let missing = false;
   for (let m = minuteOf(start); m <= asOf; m += MINUTE_MS) {
@@ -236,12 +296,15 @@ export async function storeLevelFlow(src: LevelSource, a: StoreLevelArgs): Promi
     for (let k = 0; k < p.t.length; k++) if (p.t[k] >= start && p.t[k] <= asOf) prints.push({ t: p.t[k], price: p.price[k], size: p.size[k], side: sideOf(p.side[k]) });
   }
   if (missing) reasons.push("no trade tape for part of the window (not built, another contract month, or a day without L1)");
+  // The approach: the last print at or before since, back through the session (across 00:00 ET), never before a data
+  // hole (live: never across a gap), at most BEFORE_LOOKBACK_MINUTES back.
+  const floor = Math.max(session0, earlier.length ? earlier[earlier.length - 1] + MINUTE_MS : -Infinity, minuteOf(since) - BEFORE_LOOKBACK_MINUTES * MINUTE_MS);
   let before: LevelPrint | null = null;
-  for (let m = minuteOf(since), n = 0; !before && n <= BEFORE_LOOKBACK_MINUTES && etDate(m) === etDate(since); m -= MINUTE_MS, n++) {
+  for (let m = minuteOf(since); !before && m >= minuteOf(floor); m -= MINUTE_MS) {
     const p = src.printsIn(root, code, m);
     if (!p) break;
     for (let k = p.t.length - 1; k >= 0; k--) {
-      if (p.t[k] <= since) {
+      if (p.t[k] <= since && p.t[k] >= floor) {
         before = { t: p.t[k], price: p.price[k], size: p.size[k], side: sideOf(p.side[k]) };
         break;
       }
@@ -262,6 +325,6 @@ export async function storeLevelFlow(src: LevelSource, a: StoreLevelArgs): Promi
     topSizes: book.valid ? book.topSizes(LEVEL_FLOW.restingLevels) : null,
     minutes,
   });
-  if (r.sideless) reasons.push("a print in a band had no inferred aggressor side");
+  if (r.sideless) reasons.push("a print in a band had no known aggressor side");
   return { complete: reasons.length === 0, reasons, normal: r.normal, levels: r.levels };
 }
