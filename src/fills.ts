@@ -596,7 +596,19 @@ export function settleTape(book: Book, minute: number, upTo: number, spec: FillS
   // A print's mark is minute x MARK_STRIDE + its index: more prints in a minute would collide with the next minute's marks
   // (the cursor and queueMark would skip or recount prints), so such a minute settles by the bar rule at its close, and
   // nothing settles before it (a clock inside it: the close does it all, so no queue volume is counted twice).
-  if (overStride(minute, p.t.length)) return bar ? closeByBar(book, bar, spec, ids, hooks, last, q) : [];
+  if (overStride(minute, p.t.length)) {
+    if (!bar) return [];
+    const fills = closeByBar(book, bar, spec, ids, hooks, last, q);
+    // The bar rule can be less strict than the tape for a stop (a leg made inside the minute is checked from the bar's
+    // range, never from the prints after it): a stop live in the minute that it leaves open is named, once per pass.
+    if (last) {
+      for (const o of book.orders) {
+        if (o.status !== STATUS.open || !isStopType(o.type) || o.activeFrom >= bar.t + MINUTE) continue;
+        process.stderr.write(`[backtester-fills] order ${o.id} (stop ${o.stopPrice}) survived the over-stride minute at ${new Date(minute).toISOString()} on the bar rule; its prints were not read, so the tape might have filled it\n`);
+      }
+    }
+    return fills;
+  }
   const fills: SimFill[] = [];
   const order = (a: SimOrder, b: SimOrder) => Number(isStopType(b.type)) - Number(isStopType(a.type)) || a.id - b.id;
   const base = (minute / MINUTE) * MARK_STRIDE;
