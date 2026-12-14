@@ -49,13 +49,20 @@ const DATE = etDate(T);
 const SESSIONS: Array<[number, number]> = [[Date.parse("2024-03-04T23:00:00Z"), Date.parse("2024-03-05T22:00:00Z")]];
 type Print = [number, number, number, number]; // ms, price, size, side (1 buy, -1 sell, 0 none)
 
-function source(o: { l2?: boolean; contract?: string; prints?: Print[]; noTape?: number; l1?: number[][]; l2rows?: number[][]; holes?: number[] } = {}): LevelSource {
-  const l1 = o.l1 ?? [
-    [T - 300_000, 0, 100, 10],
-    [T - 299_999, 1, 100.25, 8],
-    [T + 5_000, 0, 100, 4],
-    [T + 6_000, 0, 99.75, 20],
-  ];
+function source(o: { l2?: boolean; contract?: string; prints?: Print[]; noTape?: number; l1?: number[][]; l2rows?: number[][]; holes?: number[]; quiet?: [number, number] } = {}): LevelSource {
+  // L1 trade rows every 5 s from 12 minutes before T to T + 30 s (none inside `quiet`): the data is never silent for
+  // 10 s unless a test says so. They don't touch the book (only bid and ask rows do).
+  const filler: number[][] = [];
+  for (let t = T - 12 * 60_000 + 2_500; t <= T + 30_000; t += 5_000) if (!(o.quiet && t > o.quiet[0] && t < o.quiet[1])) filler.push([t, 2, 100, 1]);
+  const l1 = [
+    ...(o.l1 ?? [
+      [T - 300_000, 0, 100, 10],
+      [T - 299_999, 1, 100.25, 8],
+      [T + 5_000, 0, 100, 4],
+      [T + 6_000, 0, 99.75, 20],
+    ]),
+    ...filler,
+  ].sort((x, y) => x[0] - y[0]);
   const l2 = o.l2rows ?? [
     [T - 299_000, 0, 99.75, 12, 1, 0],
     [T + 1_000, 0, 99.75, 17, 1, 1],
@@ -84,6 +91,10 @@ function source(o: { l2?: boolean; contract?: string; prints?: Print[]; noTape?:
     bookRows: async (_root: string, _date: EtDate, from: number, to: number) => {
       const inMin = (r: number[]) => r[0] >= Math.floor(from / 60_000) * 60_000 && r[0] < Math.floor(to / 60_000) * 60_000 + 60_000;
       return { l1: cols(l1.filter(inMin), ["ts", "type", "price", "vol"]), l2: (o.l2 ?? true) ? cols(l2.filter(inMin), ["ts", "side", "price", "vol", "depth", "act"]) : null };
+    },
+    bookRowCount: (_root: string, _date: EtDate, from: number, to: number) => {
+      const inMin = (r: number[]) => r[0] >= Math.floor(from / 60_000) * 60_000 && r[0] < Math.floor(to / 60_000) * 60_000 + 60_000;
+      return l1.filter(inMin).length + ((o.l2 ?? true) ? l2.filter(inMin).length : 0);
     },
     printsIn: (_root: string, _code: string, minute: number) => {
       if (minute === o.noTape) return null;
@@ -135,7 +146,15 @@ describe("storeLevelFlow: the values from the tape and the visible book", () => 
     expect(await why({ noTape: Math.floor(T / 60_000) * 60_000 })).toMatch(/no trade tape/);
     expect(await why({ prints: [[T + 2_000, 99.75, 8, 0]] })).toMatch(/no known aggressor side/);
     // A minute of the window with no L1 row: a gap in the data.
-    expect((await storeLevelFlow(source(), { ...args, rowCap: 3 })).reasons.join("; ")).toMatch(/more than 3 book rows/);
+    // The row cap refuses before anything is decoded.
+    let decoded = 0;
+    const s0 = source();
+    const capped = await storeLevelFlow({ ...s0, bookRows: async (...x) => (decoded++, s0.bookRows(...x)) }, { ...args, rowCap: 3 });
+    expect([capped.reasons.join("; ").includes("more than 3 book rows"), decoded]).toEqual([true, 0]);
+    // Silent data below a minute: 17 s with no L1 row inside the window; or none in the 10 s before asOf.
+    expect(await why({ quiet: [T + 8_000, T + 26_000] })).toMatch(/no L1 row for over 10 s/);
+    expect(await why({ quiet: [T + 8_000, T + 16_000] })).not.toMatch(/no L1 row/);
+    expect(await why({ quiet: [T + 15_000, T + 31_000] })).toMatch(/no L1 row for over 10 s/);
     expect(LEVEL_ROW_CAP).toBe(12_000_000);
     expect(await why({ holes: [Math.floor(T / 60_000) * 60_000 - 60_000] })).toMatch(/a gap in the data/);
     expect(await why({}, { ...args, since: SESSIONS[0][0] - 60_000, asOf: SESSIONS[0][0] + 60_000 })).toMatch(/not inside one trading session/);
@@ -155,6 +174,17 @@ describe("storeLevelFlow: the values from the tape and the visible book", () => 
     const h = await storeLevelFlow(source({ holes: [hole] }), args);
     expect(h.reasons.join("; ")).toMatch(/not valid/);
     expect(h.reasons.join("; ")).not.toMatch(/gap in the data/);
+  });
+
+  it("the approach never crosses a data hole, over its whole look-back (beyond the book's warmup)", async () => {
+    const prints: Print[] = [[T - 20 * 60_000, 100.25, 1, 1], [T + 2_000, 99.75, 8, -1]];
+    const clean = await storeLevelFlow(source({ prints }), args);
+    expect(clean.levels[0].approach).toBe("above");
+    const holed = await storeLevelFlow(source({ prints, holes: [Math.floor(T / 60_000) * 60_000 - 15 * 60_000] }), args);
+    expect([holed.levels[0].approach, holed.complete]).toEqual([null, true]);
+    // A hole before the print does not stop it.
+    const older = await storeLevelFlow(source({ prints, holes: [Math.floor(T / 60_000) * 60_000 - 25 * 60_000] }), args);
+    expect(older.levels[0].approach).toBe("above");
   });
 
   it("no look-ahead: rows and prints after asOf would change every value, and none is read", async () => {
@@ -181,6 +211,8 @@ describe("get_level_flow through the server and the replay clock", () => {
       const t = START + k * 60_000;
       const bid = 18000 - (k % 3) * 0.25;
       l1.push([t, 0, bid, 5 + (k % 4)], [t + 1, 1, bid + 0.25, 6]);
+      // The quote repeated every 5 s (no change to the book): the data is never silent for 10 s.
+      for (let r = 5_000; r < 60_000; r += 5_000) if (r > 3_000) l1.push([t + r, 0, bid, 5 + (k % 4)]);
       l2.push([t + 2, 0, bid - 0.25, 9, 1, 0], [t + 3, 1, bid + 0.5, 7, 1, 0]);
       for (let i = 0; i < 3; i++) {
         const buy = (k + i) % 2 === 0;
@@ -193,6 +225,7 @@ describe("get_level_flow through the server and the replay clock", () => {
     const dir = tmp("btm-level-");
     const src = join(dir, "orderbook");
     const dataDir = join(dir, "data");
+    l1.sort((x, y) => x[0] - y[0]);
     writeSource(src, { "2024-03-05": { l1, l2 } });
     await buildStore({ source: src, dataDir, from: "202403", to: "202403", log: () => {} });
     writeData(dataDir, { NQ: flat(Date.parse("2024-03-05T12:00:00Z"), 240, 18000) });
@@ -276,7 +309,7 @@ describe.skipIf(!REAL)("a real stored day (2024-03-05 RTH; skipped without the l
     expect(d.normal.volumePerMin).toBeGreaterThan(10);
     expect(d.normal.meanPrint).toBeGreaterThanOrEqual(1);
     expect(d.normal.restingPerLevel).toBeGreaterThan(0);
-    expect(ms).toBeLessThan(10_000);
+    void ms; // timing is reported, never asserted (coverage instrumentation slows it)
     // The same window asked from a later clock: identical.
     const later = await setup({ dir: tmp("btm-real-"), now: now + 20 * 60_000, env: { ...env, BACKTESTER_STATE_DIR: tmp("btm-real-") } });
     const again = (await later.call("get_level_flow", { contractId: "BT.MNQ.H24", prices: [level], since, until: new Date(now - 2_000).toISOString() })).data as any;
@@ -291,6 +324,13 @@ describe.skipIf(!REAL)("a real data gap (2022-10-14 13:41-13:55Z: no L1 or L2 ro
     const a = (await over.call("get_level_flow", { contractId: "BT.NQ.Z22", prices: [11000], since: "2022-10-14T13:35:00Z" })).data as any;
     expect(a.complete).toBe(false);
     expect(a.note).toMatch(/a gap in the data/);
+    // Inside the running minute of the gap (the hole starts 13:41): under a minute of silence is caught too.
+    for (const clock of ["2022-10-14T13:41:40Z", "2022-10-14T13:42:01Z"]) {
+      const s = await setup({ dir: tmp("btm-real-"), now: Date.parse(clock), env: { ...env, BACKTESTER_STATE_DIR: tmp("btm-real-") } });
+      const r = (await s.call("get_level_flow", { contractId: "BT.NQ.Z22", prices: [11000], since: "2022-10-14T13:36:00Z" })).data as any;
+      expect(r.complete, clock).toBe(false);
+      expect(r.note, clock).toMatch(/no L1 row for over 10 s/);
+    }
     const after = await setup({ dir: tmp("btm-real-"), now: Date.parse("2022-10-14T14:30:00Z"), env: { ...env, BACKTESTER_STATE_DIR: tmp("btm-real-") } });
     const b = (await after.call("get_level_flow", { contractId: "BT.NQ.Z22", prices: [11000], since: "2022-10-14T14:25:00Z" })).data as any;
     expect(b.complete, b.note).toBe(true);

@@ -562,6 +562,15 @@ export class DerivedStore {
     return this.dayInfos.get(k) ?? null;
   }
 
+  /** How many L1 and L2 rows bookRows returns for the minutes from `from`'s to `to`'s, from the minute index (nothing read). */
+  bookRowCount(root: string, date: EtDate, from: number, to: number): number {
+    const day = readDay(this.dataDir, root, date);
+    if (!day) return 0;
+    const minute = (x: number) => Math.floor(x / 60000) * 60000;
+    const n = (ref: SourceRef | null) => (ref ? rowAt(ref.index, minute(to) + 60000, ref.rows) - rowAt(ref.index, minute(from), ref.rows) : 0);
+    return n(day.l1) + n(day.l2);
+  }
+
   /**
    * A day's raw L1 and L2 rows of the minutes from `from`'s to `to`'s (UTC ms), through the minute index: the caller
    * filters by time (never past its clock) and by session (levelstore.ts). Null for a part the day doesn't have.

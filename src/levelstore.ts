@@ -30,6 +30,8 @@ export const LEVEL_WARMUP_MS = 10 * 60_000;
 export const BEFORE_LOOKBACK_MINUTES = 60;
 /** At most this many L1 and L2 rows are read for one call (about 40 bytes a row decoded); past it the result is incomplete (deterministic, never by wall time). */
 export const LEVEL_ROW_CAP = 12_000_000;
+/** No L1 row for longer than this inside the window is a gap (live's SILENCE_LIMIT_MS between hub messages). */
+export const LEVEL_SILENCE_MS = 10_000;
 
 type BookSide = "bid" | "ask";
 /** A level's key: its tick index, doubled, plus 1 for the ask side. */
@@ -167,6 +169,8 @@ export interface LevelSource {
   dayInfo(root: string, date: EtDate): DayInfo | null;
   /** The day's raw L1 and L2 rows of the minutes [from, to] (columns of store.ts L1_COLUMNS, L2_COLUMNS). */
   bookRows(root: string, date: EtDate, from: number, to: number): Promise<{ l1: Columns | null; l2: Columns | null }>;
+  /** How many L1 and L2 rows bookRows would return for the same minutes (the minute index; nothing decoded). */
+  bookRowCount(root: string, date: EtDate, from: number, to: number): number;
   printsIn(root: string, code: string, minute: number): { t: Float64Array; price: Float64Array; size: Uint32Array; side: Int8Array } | null;
   flowRecords(root: string, code: string, from: number, to: number, cutoff: number): { byMinute: Map<number, MinuteRecord> } | null;
 }
@@ -210,9 +214,13 @@ export async function storeLevelFlow(src: LevelSource, a: StoreLevelArgs): Promi
   if (!session || start < session[0]) reasons.push("the window is not inside one trading session");
   const session0 = session ? session[0] : start;
   const warmFrom = Math.max(session0, start - LEVEL_WARMUP_MS);
-  const dates = [...new Set([etDate(warmFrom), etDate(asOf)])];
+  // The approach looks back at most BEFORE_LOOKBACK_MINUTES from since, inside the session; holes are found over both.
+  const lookFrom = Math.max(session0, minuteOf(since) - BEFORE_LOOKBACK_MINUTES * MINUTE_MS);
+  const holeFrom = Math.min(warmFrom, lookFrom);
+  const dates = [...new Set([etDate(holeFrom), etDate(warmFrom), etDate(asOf)])];
   const infos = new Map(dates.map((d) => [d, src.dayInfo(root, d)] as const));
   for (const [date, info] of infos) {
+    if (date < etDate(warmFrom)) continue; // a day only the approach's look-back reaches
     if (!info || !info.l2) reasons.push(`no depth (L2) data for ${date}`);
     if (info && info.contract !== code) reasons.push(`the stored book of ${date} is another contract month (${info.contract ?? "none"})`);
   }
@@ -221,10 +229,18 @@ export async function storeLevelFlow(src: LevelSource, a: StoreLevelArgs): Promi
   const inSessions = (ms: number) => [...infos.values()].some((info) => !!info && info.sessions.some(([x, y]) => ms >= x && ms < y));
   const hasRows = (m: number) => !!infos.get(etDate(m))?.l1Minutes.has(m);
   const holes: number[] = [];
-  for (let m = minuteOf(warmFrom); m + MINUTE_MS <= asOf; m += MINUTE_MS) if (m >= session0 && inSessions(m) && !hasRows(m)) holes.push(m);
+  for (let m = minuteOf(holeFrom); m + MINUTE_MS <= asOf; m += MINUTE_MS) if (m >= session0 && inSessions(m) && !hasRows(m)) holes.push(m);
   if (holes.some((m) => m + MINUTE_MS > start)) reasons.push("the store has no data for part of the window (a gap in the data)");
   const earlier = holes.filter((m) => m + MINUTE_MS <= start);
   const cleanFrom = earlier.length ? Math.max(warmFrom, earlier[earlier.length - 1] + MINUTE_MS) : warmFrom;
+  // L1 silence, below a minute (live's 10 s silence rule): any span over SILENCE_MS inside the window with no L1 row,
+  // or none in the SILENCE_MS before asOf, makes the result incomplete.
+  let lastL1 = cleanFrom * 1000;
+  let silent = false;
+  const heard = (us: number) => {
+    if (us > start * 1000 && us - lastL1 > LEVEL_SILENCE_MS * 1000) silent = true;
+    lastL1 = us;
+  };
   // The book: the L1 and L2 rows from cleanFrom through asOf (never after it), read a few minutes at a time.
   const asked = a.prices.map((p) => Math.round(onGrid(p, tick) / tick));
   const book = new VisibleBook(tick, new Set(asked));
@@ -236,11 +252,12 @@ export async function storeLevelFlow(src: LevelSource, a: StoreLevelArgs): Promi
   for (const date of readDates) {
     const info = infos.get(date) ?? src.dayInfo(root, date);
     if (!info || rows > cap) continue;
+    // The cap is checked on the minute index before anything is decoded.
+    rows += src.bookRowCount(root, date, cleanFrom, asOf);
+    if (rows > cap) break;
     const { l1, l2 } = await src.bookRows(root, date, cleanFrom, asOf);
     const n1 = l1 ? l1.ts.length : 0;
     const n2 = l2 ? l2.ts.length : 0;
-    rows += n1 + n2;
-    if (rows > cap) break;
     // The rows used: from cleanFrom through asOf (µs), inside one of the day's sessions.
     const lo = cleanFrom * 1000;
     const hi = asOf * 1000;
@@ -260,7 +277,9 @@ export async function storeLevelFlow(src: LevelSource, a: StoreLevelArgs): Promi
       if (t1 <= t2) {
         const c = l1 as Columns;
         const k = c.type[i];
-        if ((k === 0 || k === 1) && use(t1)) {
+        const used = use(t1);
+        if (used) heard(t1);
+        if ((k === 0 || k === 1) && used) {
           if (k === 0) {
             q.bid = c.price[i];
             q.bidSize = c.vol[i];
@@ -281,6 +300,7 @@ export async function storeLevelFlow(src: LevelSource, a: StoreLevelArgs): Promi
     }
   }
   book.flush();
+  if (silent || asOf * 1000 - lastL1 > LEVEL_SILENCE_MS * 1000) reasons.push(`the data has no L1 row for over ${LEVEL_SILENCE_MS / 1000} s in the window (a gap in the data)`);
   if (rows > cap) reasons.push(`the window needs more than ${cap} book rows: ask a shorter one`);
   if (book.validFrom === null || book.validFrom > since) reasons.push("the book was not valid (both sides seen) from the window's start");
   if (book.unknown.some((u) => u.t >= since && u.t <= asOf)) reasons.push("an asked level changed before its size was known (outside the warmup's view)");
@@ -298,13 +318,16 @@ export async function storeLevelFlow(src: LevelSource, a: StoreLevelArgs): Promi
   if (missing) reasons.push("no trade tape for part of the window (not built, another contract month, or a day without L1)");
   // The approach: the last print at or before since, back through the session (across 00:00 ET), never before a data
   // hole (live: never across a gap), at most BEFORE_LOOKBACK_MINUTES back.
-  const floor = Math.max(session0, earlier.length ? earlier[earlier.length - 1] + MINUTE_MS : -Infinity, minuteOf(since) - BEFORE_LOOKBACK_MINUTES * MINUTE_MS);
+  const beforeSince = holes.filter((m) => m + MINUTE_MS <= since);
+  const floor = Math.max(lookFrom, beforeSince.length ? beforeSince[beforeSince.length - 1] + MINUTE_MS : -Infinity);
   let before: LevelPrint | null = null;
-  for (let m = minuteOf(since); !before && m >= minuteOf(floor); m -= MINUTE_MS) {
+  for (let m = minuteOf(since); !before && m >= floor; m -= MINUTE_MS) {
     const p = src.printsIn(root, code, m);
     if (!p) break;
     for (let k = p.t.length - 1; k >= 0; k--) {
-      if (p.t[k] <= since && p.t[k] >= floor) {
+      // floor is a minute boundary (a hole's end, since's minute less the look-back, or a session start): every print of
+      // the minutes searched is at or after it.
+      if (p.t[k] <= since) {
         before = { t: p.t[k], price: p.price[k], size: p.size[k], side: sideOf(p.side[k]) };
         break;
       }
