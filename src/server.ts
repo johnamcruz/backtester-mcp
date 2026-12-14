@@ -3,6 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ReplayError, specOf, type Outcome, type ReplayExchange } from "./client.js";
 import { FLOW_WINDOW_MAX, FLOW_WINDOWS_MAX, publicConfig, type Config } from "./config.js";
+import { LEVEL_FLOW } from "./levelflow.js";
 import {
   BAR_UNITS,
   ORDER_TYPES,
@@ -454,6 +455,28 @@ export function createServer(deps: Deps): McpServer {
       const res = client.barsWithFlow(a, windows);
       return { ...base(res.bars.length), ...res };
     }),
+  );
+
+  server.registerTool(
+    "get_level_flow",
+    {
+      title: "The tape and the book at given prices",
+      description:
+        "At-level values for each price (on the tick grid) from `since` to `asOf` (`until`, else the replay clock; never after it): aggressive buy and sell volume at the price and within `bandTicks` ticks, " +
+        "how far price traded past it, what rests there at asOf, and the size added, pulled and refilled there, the largest print, the last 30 s and 60 s delta, each also against the session's normal. " +
+        "get_server_config.levelFields gives the words for every key. complete=false (with `note`) when the history does not cover the whole window: use no value then. " +
+        `A micro's prices read its full-size contract's tape and book (NQ only). Windows up to ${LEVEL_FLOW.maxWindowMs / 60_000} minutes. ` +
+        "Replay: sides are inferred (the quote rule, else the tick rule) and book changes are timed by the exchange (README, Differences from projectx-mcp).",
+      inputSchema: {
+        contractId: z.string().min(1).describe('Contract ID, e.g. "BT.MNQ.M24". Get it from search_contracts.'),
+        prices: z.array(z.number().positive().finite()).min(1).max(LEVEL_FLOW.maxPrices),
+        since: z.string().datetime({ offset: true }),
+        until: z.string().datetime({ offset: true }).optional(),
+        bandTicks: z.number().int().min(0).max(LEVEL_FLOW.maxBandTicks).default(LEVEL_FLOW.defaultBandTicks),
+      },
+      annotations: read,
+    },
+    handler(async (a: { contractId: string; prices: number[]; since: string; until?: string; bandTicks: number }) => client.levelFlow(a)),
   );
 
   server.registerTool(

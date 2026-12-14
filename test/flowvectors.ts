@@ -29,8 +29,11 @@ import { FlowEngine } from "../src/flowengine.js";
 import { MINUTE_MS, cumulativeDeltas, footprintBar, minuteOf, newBucket, recordOf, rowOf, type MinuteRecord } from "../src/orderflow.js";
 import { flowBars, flowRange, flowSourceContract, sessionReadFrom, spanMinutes } from "../src/flowtools.js";
 import { tradingDayStart } from "../src/risk.js";
+import { LEVEL_FLOW, levelFlow, type LevelChange, type LevelPrint } from "../src/levelflow.js";
 
 export const VECTOR_SCHEMA = "projectx-orderflow-vector/1";
+/** The projectx-mcp commit the copies in test/vectors/projectx/ come from (README "Order flow"). */
+export const PROJECTX_COMMIT = "e51ae5026668f8a1eddabac14edd47db51172cee";
 
 export type Step =
   | { at: number; hub: "trade" | "depth" | "quote"; contractId: string; payload: unknown }
@@ -80,6 +83,14 @@ function parseTimestamp(value: unknown, receivedAt: number): { t: number; bad: b
 }
 
 /** orderflow.ts#Book, reduced to what the conversion needs: the level changes, validity and the best levels. */
+/** orderflow.ts#median: the median, 0 for none. */
+const median = (values: readonly number[]) => {
+  if (!values.length) return 0;
+  const v = [...values].sort((a, b) => a - b);
+  const m = v.length >> 1;
+  return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
+};
+
 class LiveBook {
   bids = new Map<number, number>();
   asks = new Map<number, number>();
@@ -94,23 +105,28 @@ class LiveBook {
     this.seenBid = this.seenAsk = false;
   }
   /** Applies one item; returns the levels it changed. */
-  apply(type: number, price: number, volume: number): Array<{ side: "bid" | "ask"; price: number; size: number }> {
+  apply(type: number, price: number, volume: number): Array<{ side: "bid" | "ask"; price: number; size: number; prevSize: number }> {
     const isAsk = ASK.has(type);
     if (!isAsk && !BID.has(type)) return [];
     const side = isAsk ? this.asks : this.bids;
     const name = isAsk ? "ask" : "bid";
-    const out: Array<{ side: "bid" | "ask"; price: number; size: number }> = [];
+    const out: Array<{ side: "bid" | "ask"; price: number; size: number; prevSize: number }> = [];
     const set = (p: number, size: number) => {
       const prev = side.get(p) ?? 0;
       if (size === 0) side.delete(p);
       else side.set(p, size);
-      if (prev !== size) out.push({ side: name, price: p, size });
+      if (prev !== size) out.push({ side: name, price: p, size, prevSize: prev });
     };
     if (BEST.has(type) && volume > 0) for (const p of [...side.keys()]) if (isAsk ? p < price : p > price) set(p, 0);
     set(price, volume);
     if (volume > 0) {
       if (isAsk) this.seenAsk = true;
       else this.seenBid = true;
+    }
+    // orderflow.ts#Book: past MAX_BOOK_LEVELS (1000) a side drops its farthest levels, each a recorded removal.
+    if (side.size > 1000) {
+      const far = [...side.keys()].sort((a, b) => (isAsk ? b - a : a - b));
+      for (const p of far.slice(0, side.size - 1000)) set(p, 0);
     }
     return out;
   }
@@ -140,6 +156,15 @@ interface Feed {
   /** Minutes (receive time) in which any hub message arrived: history's "L1 data in the minute" (flowstore.ts#flowRecords). */
   msgMinutes: Set<number>;
   book: LiveBook;
+  /** get_level_flow's history, as live's feed keeps it (flowfeed.ts levelPrints, levelChanges, bookValidAt): ms times. */
+  lvPrints: LevelPrint[];
+  lvChanges: LevelChange[];
+  bookValidAt: number | null;
+  /** When live allocated the at-level history (the contract's first get_level_flow call); nothing is kept before. */
+  levelSince: number | null;
+  /** Gaps over 10 s between hub messages (flowfeed.ts#touch) and the receive-minus-exchange delay of recent prints. */
+  silences: Array<{ from: number; to: number }>;
+  skews: number[];
 }
 
 /** What a conversion did that history can't (counted, for the test to list). */
@@ -156,7 +181,7 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
   let restBars: Array<Record<string, unknown> & { t: string }> = [];
   const results: unknown[] = [];
   const subscribe = (id: string, at: number) => {
-    if (!feeds.has(id)) feeds.set(id, { events: [], intervals: [{ from: at, to: null }], lastMsg: null, msgMinutes: new Set(), book: new LiveBook() });
+    if (!feeds.has(id)) feeds.set(id, { events: [], intervals: [{ from: at, to: null }], lastMsg: null, msgMinutes: new Set(), book: new LiveBook(), lvPrints: [], lvChanges: [], bookValidAt: null, levelSince: null, silences: [], skews: [] });
     return feeds.get(id) as Feed;
   };
   for (const step of v.steps) {
@@ -170,6 +195,8 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
         if (last && last.to === null) last.to = Math.max(last.from, Math.min(at, f.lastMsg ?? last.from));
         f.book.clear();
         f.events.push({ at, ev: { k: "reset", t: at * 1000 } });
+        if (f.levelSince !== null) f.lvChanges.push({ t: at, side: "bid", price: 0, size: 0, prevSize: 0, reset: true });
+        f.bookValidAt = null;
       }
     } else if (step.hub === "resubscribed") {
       const f = feeds.get(step.contractId);
@@ -179,6 +206,8 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
       // Pushes for a contract before its first tool call are ignored, as live.
       const f = feeds.get(step.contractId);
       if (!f) continue;
+      // flowfeed.ts#touch: a gap over 10 s since the last message is a silence.
+      if (f.lastMsg !== null && at - f.lastMsg > 10_000) f.silences.push({ from: f.lastMsg, to: at });
       f.lastMsg = at;
       f.msgMinutes.add(minuteOf(at));
       if (step.hub === "quote") notes.quotesNotConverted++;
@@ -188,6 +217,16 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
           const ts = parseTimestamp(raw.timestamp, at);
           const side = raw.type === 0 ? "buy" : raw.type === 1 ? "sell" : null;
           f.events.push({ at, ev: { k: "trade", t: ts.t * 1000, price: raw.price, size: raw.volume, side, bad: ts.bad } });
+          // Live keeps a print for get_level_flow unless it is timed before the current live interval (a replay on resubscribe).
+          const last = f.intervals.at(-1);
+          if (!(last && ts.t < (last.to === null ? last.from : last.to))) {
+            // flowfeed.ts#onTrade: the delay of a print with a usable time (the last 101), then the at-level history.
+            if (!ts.bad) {
+              f.skews.push(at - ts.t);
+              if (f.skews.length > 101) f.skews.shift();
+            }
+            if (f.levelSince !== null) f.lvPrints.push({ t: ts.t, price: raw.price, size: raw.volume, side });
+          }
         }
       } else {
         const items = asList(step.payload).filter((r): r is Record<string, any> => isObj(r) && finite(r.type) && (r.type === DOM.Reset || (finite(r.price) && finite(r.volume) && r.volume >= 0)));
@@ -197,9 +236,17 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
           if (r.type === DOM.Reset) {
             f.book.clear();
             f.events.push({ at, ev: { k: "reset", t: at * 1000 } });
+            if (f.levelSince !== null) f.lvChanges.push({ t: at, side: "bid", price: 0, size: 0, prevSize: 0, reset: true });
+            f.bookValidAt = null;
             continue;
           }
-          for (const c of f.book.apply(r.type, r.price, r.volume)) f.events.push({ at, ev: { k: "level", t: at * 1000, ...c } });
+          const wasValid = f.book.valid;
+          for (const c of f.book.apply(r.type, r.price, r.volume)) {
+            f.events.push({ at, ev: { k: "level", t: at * 1000, side: c.side, price: c.price, size: c.size } });
+            if (f.levelSince !== null) f.lvChanges.push({ t: at, ...c });
+          }
+          if (!f.book.valid) f.bookValidAt = null;
+          else if (!wasValid) f.bookValidAt = at;
         }
         if (f.book.valid) {
           const b = f.book.best("bid");
@@ -231,7 +278,88 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
     return out;
   }
 
+  /** live flowfeed.ts#levelFlow over the converted feed: the same completeness rules and inputs. */
+  function levelCall(a: Record<string, any>, now: number): unknown {
+    const source = toLive(flowSourceContract(toBt(a.contractId)));
+    subscribe(source, now);
+    const f = feeds.get(source) as Feed;
+    // flowfeed.ts#levelFlow: the history is allocated on the first call (empty then).
+    if (f.levelSince === null) f.levelSince = now;
+    const since = Date.parse(a.since);
+    const asOf = Math.min(a.until === undefined ? now : Date.parse(a.until), now - LEVEL_FLOW.settleMs);
+    const tick = v.tickSize as number;
+    const bandTicks = a.bandTicks ?? LEVEL_FLOW.defaultBandTicks;
+    const sessionFrom = tradingDayStart(new Date(since)).getTime();
+    const minutes = [...records(source, sessionFrom, minuteOf(since) - MINUTE_MS, now).values()].filter((r) => r.t < minuteOf(since));
+    const start = Math.min(since, asOf - LEVEL_FLOW.longDeltaMs);
+    const reasons: string[] = [];
+    if (f.levelSince > start) reasons.push("the at-level history starts at this server's first get_level_flow call for the contract");
+    if (f.silences.some((g) => g.to > start && g.from < asOf) || f.lastMsg === null || asOf - f.lastMsg > 10_000) reasons.push("the feed was silent for over 10 s in the window");
+    if (median(f.skews) > LEVEL_FLOW.settleMs) reasons.push(`prints arrive more than ${LEVEL_FLOW.settleMs / 1000} s after their time: the window's end is not settled`);
+    if (!f.intervals.some((iv) => iv.from <= start && (iv.to === null || iv.to >= asOf))) reasons.push("the trade feed was not live through the whole window (it starts at this server's subscription; a disconnect breaks it)");
+    const later = f.lvChanges.filter((c) => c.t >= since);
+    if (later.some((c) => c.reset)) reasons.push("the book was reset or the feed disconnected in the window");
+    if (f.bookValidAt === null || f.bookValidAt > since) reasons.push("the book was not valid (both sides seen) from the window's start");
+    const newest = f.lvChanges.length ? f.lvChanges[f.lvChanges.length - 1].t : null;
+    const same = (x: number, y: number) => Math.round((x - y) / tick) === 0;
+    const sizeAt = (side: "bid" | "ask", price: number) => {
+      for (const [p, size] of side === "bid" ? f.book.bids : f.book.asks) if (same(p, price)) return size;
+      return 0;
+    };
+    let resting: (side: "bid" | "ask", price: number) => number | null;
+    let topSizes: number[] | null = null;
+    if (newest === null || asOf >= newest) {
+      resting = (side, price) => (f.book.valid ? sizeAt(side, price) : null);
+      if (f.book.valid) {
+        const best = (m: Map<number, number>, desc: boolean) => [...m.entries()].sort((x, y) => (desc ? y[0] - x[0] : x[0] - y[0])).slice(0, LEVEL_FLOW.restingLevels).map(([, sz]) => sz);
+        topSizes = [...best(f.book.bids, true), ...best(f.book.asks, false)];
+      }
+    } else {
+      const after = later.filter((c) => c.t > asOf);
+      const known = f.book.valid && !after.some((c) => c.reset);
+      if (!known) reasons.push("the book at asOf can't be rebuilt");
+      resting = (side, price) => {
+        if (!known) return null;
+        let size = sizeAt(side, price);
+        for (let k = after.length - 1; k >= 0; k--) if (after[k].side === side && same(after[k].price, price)) size = after[k].prevSize;
+        return size;
+      };
+    }
+    const r = levelFlow({
+      prices: a.prices,
+      tick,
+      bandTicks,
+      since,
+      asOf,
+      prints: f.lvPrints.filter((p) => p.t >= start && p.t <= asOf),
+      // The approach only from a print inside the live interval covering start (flowfeed.ts#approachFrom).
+      before: (() => {
+        const p = [...f.lvPrints].reverse().find((x) => x.t <= since) ?? null;
+        const cover = f.intervals.find((iv) => iv.from <= start && (iv.to === null || iv.to >= start));
+        return p && cover && p.t >= cover.from ? p : null;
+      })(),
+      changes: later.filter((c) => c.t <= asOf),
+      resting,
+      topSizes,
+      minutes,
+    });
+    if (r.sideless) reasons.push("a print in a band had no known aggressor side");
+    return {
+      contractId: a.contractId,
+      sourceContractId: source,
+      since: new Date(since).toISOString(),
+      asOf: new Date(asOf).toISOString(),
+      tickSize: tick,
+      bandTicks,
+      complete: reasons.length === 0,
+      ...(reasons.length ? { note: `Incomplete: ${reasons.join("; ")}.` } : {}),
+      normal: r.normal,
+      levels: r.levels,
+    };
+  }
+
   function callTool(tool: string, a: Record<string, any>, now: number): unknown {
+    if (tool === "get_level_flow") return levelCall(a, now);
     if (tool === "get_order_flow") {
       subscribe(a.contractId, now);
       const cur = minuteOf(now);

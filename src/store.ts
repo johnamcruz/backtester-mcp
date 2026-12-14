@@ -6,6 +6,7 @@ import { BarSeries, MINUTE } from "./bars.js";
 import { etDate, etDayBounds, sessionsOf, type EtDate } from "./calendar.js";
 import { EMPTY_QUOTE, normalizeL1, normalizeL2, queueAhead, type DepthEvent, type MinuteBars, type QuoteEvent, type QuoteState, type TradeEvent } from "./events.js";
 import { ParquetFile } from "./parquet.js";
+import type { DayInfo } from "./levelstore.js";
 import { firstAt, readTape, type Tape } from "./tape.js";
 import { FLOW_FORMAT, flowRecords, readFlowDay, type FlowDay, type FlowSummary } from "./flowstore.js";
 import { quarantineHashOf, type Conflict, type MinuteRun, type Outside, type Quarantined } from "./dayassign.js";
@@ -216,6 +217,8 @@ export class DerivedStore {
   private readonly fallbacks = new Map<string, PriceFallback | null>();
   /** One decoded trade tape per root (the day the fill loop is on): "root.date" -> the tape and the day's contract. */
   private readonly tapes = new Map<string, { key: string; tape: Tape | null; contract: string | null }>();
+  /** levelstore.ts's day facts, a few days held. */
+  private readonly dayInfos = new Map<string, DayInfo | null>();
 
   constructor(
     private readonly dataDir: string,
@@ -546,6 +549,45 @@ export class DerivedStore {
       out.depth = normalizeL2(cols, day.sessions).filter((e) => inRange(e.t));
     }
     return out;
+  }
+
+  /** A day's sessions, whether it has L2 rows, its contract and its L1 minutes (levelstore.ts DayInfo); null: no stored day. Held per day. */
+  dayInfo(root: string, date: EtDate): DayInfo | null {
+    const k = `${root}.${date}`;
+    if (!this.dayInfos.has(k)) {
+      const day = readDay(this.dataDir, root, date);
+      if (this.dayInfos.size >= 8) this.dayInfos.delete(this.dayInfos.keys().next().value as string);
+      this.dayInfos.set(k, day ? { sessions: day.sessions, l2: !!day.l2 && day.l2.kept > 0, contract: day.contract, l1Minutes: new Set((day.l1?.index ?? []).map(([m]) => m)) } : null);
+    }
+    return this.dayInfos.get(k) ?? null;
+  }
+
+  /** How many L1 and L2 rows bookRows returns for the minutes from `from`'s to `to`'s, from the minute index (nothing read). */
+  bookRowCount(root: string, date: EtDate, from: number, to: number): number {
+    const day = readDay(this.dataDir, root, date);
+    if (!day) return 0;
+    const minute = (x: number) => Math.floor(x / 60000) * 60000;
+    const n = (ref: SourceRef | null) => (ref ? rowAt(ref.index, minute(to) + 60000, ref.rows) - rowAt(ref.index, minute(from), ref.rows) : 0);
+    return n(day.l1) + n(day.l2);
+  }
+
+  /**
+   * A day's raw L1 and L2 rows of the minutes from `from`'s to `to`'s (UTC ms), through the minute index: the caller
+   * filters by time (never past its clock) and by session (levelstore.ts). Null for a part the day doesn't have.
+   */
+  async bookRows(root: string, date: EtDate, from: number, to: number): Promise<{ l1: Record<string, Float64Array> | null; l2: Record<string, Float64Array> | null }> {
+    const m = this.manifest(root);
+    const day = readDay(this.dataDir, root, date);
+    if (!m || !day) return { l1: null, l2: null };
+    const src = this.sourceDir ?? m.source;
+    const minute = (x: number) => Math.floor(x / 60000) * 60000;
+    const read = async (ref: SourceRef | null, cols: string[]) => {
+      if (!ref) return null;
+      const f = await ParquetFile.open(join(src, ref.file));
+      return f.read(ref.rowGroup, cols, rowAt(ref.index, minute(from), ref.rows), rowAt(ref.index, minute(to) + 60000, ref.rows));
+    };
+    // The L2 rank (depth) is not read: the book is keyed by price.
+    return { l1: await read(day.l1, L1_COLUMNS), l2: await read(day.l2, L2_COLUMNS.filter((c) => c !== "depth")) };
   }
 
   /**
