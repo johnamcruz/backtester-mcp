@@ -300,7 +300,11 @@ export function createServer(deps: Deps): McpServer {
     handler(async () => {
       const now = client.now();
       const pub = publicConfig(config);
+      // The store's flow format against this build's: with order flow on, a mismatch fails the call (never null flow in silence).
+      const flowFormatError = client.flowFormatError();
+      if (flowFormatError && config.barsOrderFlow) throw new Error(flowFormatError);
       return {
+        flowFormatError,
         ...pub,
         clock: { ...pub.clock, now: now.toISOString() },
         data: client.dataRanges(),

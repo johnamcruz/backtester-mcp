@@ -5,7 +5,7 @@ import { addDays, etDate, etDayBounds, parseMonthCode, tradingDayStartEt, type E
 import { readNow } from "./clock.js";
 import type { Config, FillModel, MarketFill } from "./config.js";
 import { ORDER_TYPES } from "./enums.js";
-import { FLOW_TICK } from "./flowstore.js";
+import { FLOW_FORMAT, FLOW_TICK } from "./flowstore.js";
 import { COMPLETE, flowBars, flowRange, flowSourceContract, plainFlow, sessionReadFrom, spanMinutes, type BarWithFlow } from "./flowtools.js";
 import {
   STATUS,
@@ -1083,6 +1083,20 @@ export class ReplayExchange {
    * The run's data source as the model may see it: nothing about the store's contents after the
    * replay clock (no last bars, counts, gaps or later contracts).
    */
+  /**
+   * Why this server can't serve the store's order flow, or null: the store's manifest states another flow format than
+   * this build's FLOW_FORMAT (an old build against a rebuilt store, or the reverse). Its flow would read as
+   * null, so it is refused instead (barsWithFlow throws; get_server_config fails while order flow is on).
+   */
+  flowFormatError(): string | null {
+    const m = this.derived?.manifest(STORE_ROOT) ?? null;
+    if (!m) return null;
+    // A store built without order flow (no flow section) is its own case: get_bars says so in its note.
+    const flow = (m as { flow?: { format?: unknown } }).flow;
+    if (!flow || flow.format === FLOW_FORMAT) return null;
+    return `the store's flow format ${String(flow.format)} differs from this server's FLOW_FORMAT ${FLOW_FORMAT}: its order flow would read as null, so it is refused; rebuild the server or the store (${REBUILD_HINT})`;
+  }
+
   storeInfo() {
     const refused = this.derived?.refusal(STORE_ROOT) ?? null;
     if (refused) return { [STORE_ROOT]: { usable: false, refused, fix: REBUILD_HINT } };
@@ -1149,6 +1163,8 @@ export class ReplayExchange {
    * flow, every bar gets empty flow and `orderFlow.note` says why.
    */
   barsWithFlow(req: BarsRequest, windows: number[]): { bars: Array<BarWithFlow<OutBar>>; orderFlow: Record<string, unknown> } {
+    const formatError = this.flowFormatError();
+    if (formatError) throw new Error(formatError);
     return this.barsOf(req, (bars, c, cutoff) => {
       const source = flowSourceContract(req.contractId);
       const largePrint = this.config.flowLargePrint;

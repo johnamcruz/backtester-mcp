@@ -277,6 +277,11 @@ What it does not know is counted against the order, never for it:
   queue is traded no faster than it was;
 - a CSV series (no store) or a minute without flow counts no volume: only a trade through fills.
 
+**The flow format.** The store's manifest states its flow format; a server build whose `FLOW_FORMAT` differs (an old build
+against a rebuilt store, or the reverse) never serves its flow as null: it says so at startup, `get_server_config`
+reports it in `flowFormatError` (and fails while `BACKTESTER_BARS_ORDER_FLOW=true`), and `get_bars` with order flow is
+refused, naming both formats: rebuild the server or the store. A store built without order flow is not a mismatch.
+
 **Trade-time fills (the tape).** `build-store` writes each day's trade tape beside its flow file
 (`derived/NQ/tape/<date>.bin.gz`, `src/tape.ts`): every print of the day in the data's order with the side the flow
 engine inferred for it. Under `queue`, a minute whose day has a current tape for the order's contract settles print by
