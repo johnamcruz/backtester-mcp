@@ -352,7 +352,7 @@ export class ReplayExchange {
     this.store = opts.store ?? new BarStore(config.dataDir);
     // The store's days without order-book data are served from the root's price CSV (store.ts PriceFallback).
     const prices = (root: string, from: number, to: number) => this.store.slice(root, from, to);
-    this.derived = opts.derived !== undefined ? opts.derived : config.useStore ? new DerivedStore(config.dataDir, config.orderbookDir, prices) : null;
+    this.derived = opts.derived !== undefined ? opts.derived : config.useStore ? new DerivedStore(config.dataDir, config.orderbookDir, prices, undefined, config.pageCacheDir) : null;
     this.clock = opts.now ?? (() => readNow(config));
   }
 

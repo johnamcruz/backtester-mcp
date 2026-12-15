@@ -228,6 +228,8 @@ export class DerivedStore {
     private readonly prices: ((root: string, from: number, to: number) => BarSeries | null) | null = null,
     /** How many decoded flow days to keep (least recently used out first). */
     private readonly flowDaysCached: number = FLOW_DAYS_CACHED,
+    /** The page-location cache of the order-book reads (parquet.ts); null: none. */
+    private readonly pageCacheDir: string | null = null,
   ) {}
 
   /** The decoded flow days held, least recently used first ("root.date"). */
@@ -535,14 +537,14 @@ export class DerivedStore {
     const inRange = (tUs: number) => tUs / 1000 >= from && tUs / 1000 < to;
     const out: DayEvents = { trades: [], quotes: [], depth: [] };
     if (day.l1) {
-      const f = await ParquetFile.open(join(src, day.l1.file));
+      const f = await ParquetFile.open(join(src, day.l1.file), { pageCacheDir: this.pageCacheDir });
       const cols = await f.read(day.l1.rowGroup, L1_COLUMNS, 0, Number.isFinite(to) ? rowAt(day.l1.index, Math.ceil(to / 60000) * 60000, day.l1.rows) : day.l1.rows);
       const l1 = normalizeL1(cols, day.sessions, day.quoteStart ?? EMPTY_QUOTE);
       out.trades = l1.trades.filter((e) => inRange(e.t));
       out.quotes = l1.quotes.filter((e) => inRange(e.t));
     }
     if (day.l2 && opts.l2 !== false) {
-      const f = await ParquetFile.open(join(src, day.l2.file));
+      const f = await ParquetFile.open(join(src, day.l2.file), { pageCacheDir: this.pageCacheDir });
       const a = Number.isFinite(from) ? rowAt(day.l2.index, Math.floor(from / 60000) * 60000, day.l2.rows) : 0;
       const b = Number.isFinite(to) ? rowAt(day.l2.index, Math.ceil(to / 60000) * 60000, day.l2.rows) : day.l2.rows;
       const cols = await f.read(day.l2.rowGroup, L2_COLUMNS, a, b);
@@ -583,11 +585,13 @@ export class DerivedStore {
     const minute = (x: number) => Math.floor(x / 60000) * 60000;
     const read = async (ref: SourceRef | null, cols: string[]) => {
       if (!ref) return null;
-      const f = await ParquetFile.open(join(src, ref.file));
+      const f = await ParquetFile.open(join(src, ref.file), { pageCacheDir: this.pageCacheDir });
       return f.read(ref.rowGroup, cols, rowAt(ref.index, minute(from), ref.rows), rowAt(ref.index, minute(to) + 60000, ref.rows));
     };
     // The L2 rank (depth) is not read: the book is keyed by price.
-    return { l1: await read(day.l1, L1_COLUMNS), l2: await read(day.l2, L2_COLUMNS.filter((c) => c !== "depth")) };
+    // L1 and L2 are read side by side (two files).
+    const [l1, l2] = await Promise.all([read(day.l1, L1_COLUMNS), read(day.l2, L2_COLUMNS.filter((c) => c !== "depth"))]);
+    return { l1, l2 };
   }
 
   /**
@@ -649,12 +653,12 @@ export class DerivedStore {
     const minute = (x: number) => Math.floor(x / 60000) * 60000;
     const inWindow: Array<[number, number]> = day.sessions.map(([a, b]) => [Math.max(a, from), Math.min(b, t)] as [number, number]).filter(([a, b]) => a < b);
     if (!inWindow.length) return null;
-    const f1 = await ParquetFile.open(join(src, day.l1.file));
+    const f1 = await ParquetFile.open(join(src, day.l1.file), { pageCacheDir: this.pageCacheDir });
     const c1 = await f1.read(day.l1.rowGroup, L1_COLUMNS, rowAt(day.l1.index, minute(from), day.l1.rows), rowAt(day.l1.index, minute(t) + 60000, day.l1.rows));
     const quote = normalizeL1(c1, inWindow, EMPTY_QUOTE, { quotes: false }).end;
     let depth: DepthEvent[] = [];
     if (day.l2) {
-      const f2 = await ParquetFile.open(join(src, day.l2.file));
+      const f2 = await ParquetFile.open(join(src, day.l2.file), { pageCacheDir: this.pageCacheDir });
       const c2 = await f2.read(day.l2.rowGroup, L2_COLUMNS, rowAt(day.l2.index, minute(from), day.l2.rows), rowAt(day.l2.index, minute(t) + 60000, day.l2.rows));
       depth = normalizeL2(c2, inWindow);
     }

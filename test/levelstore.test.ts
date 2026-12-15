@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildStore } from "../src/storebuild.js";
@@ -187,6 +187,35 @@ describe("storeLevelFlow: the values from the tape and the visible book", () => 
     expect(older.levels[0].approach).toBe("above");
   });
 
+  it("right now: a print and a book row exactly at asOf count; a print 1 ms and a book row 1 µs after it do not", async () => {
+    const prints: Print[] = [
+      [T + 2_000, 99.75, 8, -1],
+      [T + 30_000, 99.75, 3, 1], // at asOf (mid-minute): counted
+      [T + 30_001, 99.75, 50, 1], // 1 ms after: never
+    ];
+    const l1 = [[T - 300_000, 0, 100, 10], [T - 299_999, 1, 100.25, 8], [T + 5_000, 0, 100, 4], [T + 6_000, 0, 99.75, 20], [T + 30_000, 0, 99.75, 33]];
+    const s0 = source({ prints, l1 });
+    // A bid row 1 µs after asOf (µs exact, past what ms rows can say): never read.
+    const late: LevelSource = {
+      ...s0,
+      bookRows: async (...x) => {
+        const r = await s0.bookRows(...x);
+        const c = r.l1!;
+        const add = (k: string, v: number) => Float64Array.from([...c[k], v]);
+        return { ...r, l1: { ts: add("ts", us(T + 30_000) + 1), type: add("type", 0), price: add("price", 99.75), vol: add("vol", 77) } };
+      },
+    };
+    const r = await storeLevelFlow(late, args);
+    expect([r.complete, r.reasons]).toEqual([true, []]);
+    expect([r.levels[0].atBuy, r.levels[0].atSell, r.levels[0].restingBid, r.levels[0].largestPrint]).toEqual([3, 8, 33, 8]);
+    // The same rows asked 1 ms later: the print and the row after asOf now count (so the test sees a read past it).
+    const later = await storeLevelFlow(late, { ...args, asOf: T + 30_001 });
+    expect([later.levels[0].atBuy, later.levels[0].restingBid]).toEqual([53, 77]);
+    // And 1 ms earlier: the print and the row at T + 30 s do not.
+    const earlier = await storeLevelFlow(late, { ...args, asOf: T + 29_999 });
+    expect([earlier.levels[0].atBuy, earlier.levels[0].restingBid]).toEqual([0, 20]);
+  });
+
   it("no look-ahead: rows and prints after asOf would change every value, and none is read", async () => {
     const after: number[][] = [[T + 30_001, 0, 99.75, 999, 1, 1], [T + 40_000, 0, 99.75, 0, 1, 2]];
     const l2rows = [[T - 299_000, 0, 99.75, 12, 1, 0], [T + 1_000, 0, 99.75, 17, 1, 1], [T + 2_000, 0, 99.75, 9, 1, 1], [T + 3_000, 0, 99.75, 15, 1, 1], [T + 6_000, 0, 99.75, 0, 1, 2]];
@@ -257,6 +286,35 @@ describe("get_level_flow through the server and the replay clock", () => {
     const again = (await later.call("get_level_flow", { contractId: "BT.MNQ.H24", prices: [18000], since: new Date(since).toISOString(), until: new Date(now - 2_000).toISOString() })).data as any;
     expect(again.levels).toEqual(d.levels);
     expect(again.normal).toEqual(d.normal);
+  }, 60_000);
+
+  it("right now at the clock: the print at clock - settle counts, and with the clock 1 ms earlier it does not", async () => {
+    // Prints at each minute's +1, +2, +3 s; the clock 2 s after minute 40's third print: asOf is that print's time.
+    const at = START + 40 * 60_000 + 3_000;
+    const since = START + 39 * 60_000;
+    const read = async (now: number) => {
+      const w = await world(now);
+      const res = await w.call("get_level_flow", { contractId: "BT.MNQ.H24", prices: [18000], since: new Date(since).toISOString() });
+      expect(res.isError, res.text).toBe(false);
+      const d = res.data as any;
+      // The server's reads keep their page locations in the run's page cache (the test world's own folder).
+      expect(w.config.pageCacheDir).toBe(join(w.dir, "page-cache"));
+      expect(readdirSync(w.config.pageCacheDir as string).filter((f) => f.endsWith(".json")).length).toBeGreaterThan(0);
+      const inWin = w.prints.filter((p) => p.t >= since && p.t <= now - 2_000 && p.price === 18000);
+      return { d, buy: inWin.filter((p) => p.side === "buy").reduce((s, p) => s + p.size, 0) };
+    };
+    const a = await read(at + 2_000);
+    expect(Date.parse(a.d.asOf)).toBe(at);
+    expect(a.d.complete, a.d.note).toBe(true);
+    expect(a.d.levels[0].atBuy).toBe(a.buy);
+    const b = await read(at + 2_000 - 1);
+    expect(b.d.levels[0].atBuy).toBe(b.buy);
+    // The print at `at` (a buy of 3 at 18000) is the difference.
+    expect(a.d.levels[0].atBuy - b.d.levels[0].atBuy).toBe(3);
+    // A clock between seconds: asOf is exactly clock - 2 s (never rounded), and the print at `at` still counts.
+    const c = await read(at + 2_000 + 357);
+    expect(c.d.asOf).toBe(new Date(at + 357).toISOString());
+    expect(c.d.levels[0].atBuy).toBe(a.d.levels[0].atBuy);
   }, 60_000);
 
   it("live's errors: since after the window's end, a window over 240 minutes; a contract without the store's history", async () => {

@@ -1,3 +1,5 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { loadConfig, publicConfig } from "../src/config.js";
 
@@ -59,6 +61,13 @@ describe("config", () => {
     expect(publicConfig(loadConfig(base)).store).toBe("on");
     expect(loadConfig({ ...base, BACKTESTER_STORE: "OFF", BACKTESTER_ORDERBOOK_DIR: "/ob" })).toMatchObject({ useStore: false, orderbookDir: "/ob" });
     expect(() => loadConfig({ ...base, BACKTESTER_STORE: "maybe" })).toThrow(/BACKTESTER_STORE must be "on" or "off"/);
+  });
+
+  it("the page-location cache: ~/.backtester-mcp/page-cache by default, a folder of one's own, or off", () => {
+    expect(loadConfig(base).pageCacheDir).toBe(join(homedir(), ".backtester-mcp", "page-cache"));
+    expect(loadConfig({ ...base, BACKTESTER_PAGE_CACHE_DIR: "/tmp/pc" }).pageCacheDir).toBe("/tmp/pc");
+    expect(loadConfig({ ...base, BACKTESTER_PAGE_CACHE_DIR: "~/pc" }).pageCacheDir).toBe(join(homedir(), "pc"));
+    expect(loadConfig({ ...base, BACKTESTER_PAGE_CACHE_DIR: "OFF" }).pageCacheDir).toBeNull();
   });
 
   it("get_bars' order-flow defaults: off with no windows unless BACKTESTER_BARS_ORDER_FLOW / BACKTESTER_BARS_FLOW_WINDOWS set them", () => {
