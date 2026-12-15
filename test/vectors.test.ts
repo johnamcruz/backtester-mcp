@@ -23,11 +23,12 @@ const DIR = join(import.meta.dirname, "vectors", "projectx");
 import { PROJECTX_COMMIT } from "./flowvectors.js";
 export { PROJECTX_COMMIT };
 const SHA256: Record<string, string> = {
-  "bars-and-session.json": "60dfa621dd08bebad163afebfb49575a5747feefd42ff33e84e4d3eacaee8b38",
+  "bars-and-session.json": "b0a03202984474ddb6e73f6b8c2cab7a75e6a2b200937bbf016821d2cf743aeb",
   "book-fields.json": "87b8d5a225ba406a867b6fa405b0e0700cdd9d32bdca1a31a2a8d3049a1b135e",
   "completeness.json": "c72edf1eabb9f92dd629f0deeb82e14f4ebc20d67582de2e2731d800f2212455",
   "level-flow.json": "853984267056cbe82383bd54d87332a0d9d06be094518636a232b7ce37fee2b9",
-  "rth-reads.json": "025cd7531847f966d567f00b2352aec5bdf6557f1d8d1882b130a9e29417c100",
+  "rth-reads.json": "0e5d3182ace167d05b1d96c4ba2724c787503285d732d67b0e7b6cf1399082bc",
+  "stacked-runs.json": "eb6df259a83db0d1d7f6f3a24b6335c0bc3cf8bdc85e8a803490077e4eca0e12",
   "trade-fields.json": "90f4521bf55447946694e64dbf6d4fa46b8009a430dab0daad1fe9ac12da98d8",
 };
 
@@ -114,7 +115,7 @@ const setAt = (o: any, path: Array<string | number>, v: unknown) => {
 };
 
 describe("projectx-mcp's golden order-flow vectors", () => {
-  it("are the six documented scenarios, byte for byte the pinned copies", () => {
+  it("are the seven documented scenarios, byte for byte the pinned copies", () => {
     expect(files).toEqual(Object.keys(SHA256).sort());
     for (const f of files) {
       expect(sha(raw(f)), f).toBe(SHA256[f]);
@@ -159,7 +160,7 @@ describe("projectx-mcp's golden order-flow vectors", () => {
   it("the expected results of every served call are compared (none skipped by accident)", () => {
     const served = files.flatMap((f) => load(f).steps.filter((s) => "call" in s && !NOT_SERVED.has(s.call.tool)));
     const count = (tool: string) => served.filter((s) => "call" in s && s.call.tool === tool).length;
-    expect([count("get_order_flow"), count("get_footprint"), count("get_bars"), count("get_level_flow"), served.length]).toEqual([11, 1, 8, 5, 25]);
+    expect([count("get_order_flow"), count("get_footprint"), count("get_bars"), count("get_level_flow"), served.length]).toEqual([12, 2, 10, 5, 29]);
     expect(files.every((f) => expectedResults(load(f)).every((e) => e !== undefined))).toBe(true);
   });
 
