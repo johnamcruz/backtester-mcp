@@ -33,7 +33,7 @@ import { LEVEL_FLOW, levelFlow, type LevelChange, type LevelPrint } from "../src
 
 export const VECTOR_SCHEMA = "projectx-orderflow-vector/1";
 /** The projectx-mcp commit the copies in test/vectors/projectx/ come from (README "Order flow"). */
-export const PROJECTX_COMMIT = "bb38764ef7852489ebdd171c6add9bfc9b83bd06"; // projectx-mcp fix/auction-print-side (the opening auction print); re-pin to its merge commit on main
+export const PROJECTX_COMMIT = "ed7e73d47f100357e36c9b6ad1d786a72395bb47"; // projectx-mcp fix/auction-print-side (the opening auction print); re-pin to its merge commit on main
 
 export type Step =
   | { at: number; hub: "trade" | "depth" | "quote"; contractId: string; payload: unknown }
@@ -214,7 +214,13 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
       f.msgMinutes.add(minuteOf(at));
       if (step.hub === "quote") notes.quotesNotConverted++;
       else if (step.hub === "trade") {
-        for (const raw of asList(step.payload)) {
+        const items = asList(step.payload);
+        // flowfeed.ts#onTrade: a trade item skipped as malformed before the trading day's first print was seen.
+        if (items.some((raw) => !isObj(raw) || !finite(raw.price) || !finite(raw.volume) || raw.volume <= 0 || raw.price <= 0)) {
+          const session = tradingDayStart(new Date(at)).getTime();
+          if (!f.open || f.open.session < session) f.open = { session, t: null };
+        }
+        for (const raw of items) {
           if (!isObj(raw) || !finite(raw.price) || !finite(raw.volume) || raw.volume <= 0 || raw.price <= 0) continue;
           const ts = parseTimestamp(raw.timestamp, at);
           const side = raw.type === 0 ? "buy" : raw.type === 1 ? "sell" : null;
@@ -224,7 +230,10 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
           // live interval opened at or before the trading-day start and is still up).
           let auction = false;
           if (!replayed) {
-            const o = openingAuction(f.open, { t: ts.t, price: raw.price, size: raw.volume, side, ...(ts.bad ? { badTimestamp: true } : {}) }, (s) => !!last && last.to === null && last.from <= s);
+            // flowfeed.ts#onTrade's liveFrom: the interval still up and opened FINALIZE_GRACE_MS (2 s) before the trading-day
+            // start in exchange time (a clock behind the exchange's by the first print's negative delay), no silence since.
+            const liveFrom = (s: number, first: { t: number }) => !!last && last.to === null && last.from + Math.max(0, first.t - at) + 2_000 <= s && !f.silences.some((g) => g.to > s - 2_000);
+            const o = openingAuction(f.open, { t: ts.t, price: raw.price, size: raw.volume, side, ...(ts.bad ? { badTimestamp: true } : {}) }, liveFrom);
             f.open = o.open;
             auction = o.auction;
           }
@@ -285,6 +294,9 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
     engine.advance(now * 1000);
     const covered = (m: number) => m + MINUTE_MS <= now && f.msgMinutes.has(m) && f.intervals.some((iv) => iv.from < m && (iv.to === null || iv.to >= m + MINUTE_MS));
     const out = new Map<number, MinuteRecord>();
+    // Live's verdict also holds a minute with an opening auction print incomplete unless every minute since the
+    // trading-day start is complete; of its reasons only the trade-feed cross-check is not already in liveFrom (silences,
+    // the interval), and history has no quote volume to check (the completeness vector's listed exceptions).
     for (let m = Math.max(minuteOf(from), minuteOf(f.intervals[0].from)); m <= to; m += MINUTE_MS) out.set(m, recordOf(engine.buckets.get(m) ?? newBucket(m), covered(m)));
     return out;
   }

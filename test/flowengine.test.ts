@@ -136,14 +136,29 @@ describe("the opening auction print (orderflow.ts#openingAuction on the inferred
     expect(rec(r, S)).toMatchObject({ auctionVolume: 0, sidelessVolume: 19 });
   });
 
-  it("a first print the rules side keeps its side, and a sideless print later is a gap", () => {
-    const { e } = opened();
+  it("a first print after a pre-open quote: the inferred side is no flag, it is the opening print; a later sideless print is a gap", () => {
+    const { e, prints } = opened();
     e.quoteState(us(S) + 10, q(18245.75, 3, 18246.25, 4));
-    e.trade(us(S) + 70_139, 18246.25, 19); // at the ask: a buy
-    e.trade(us(S) + 90_000, 18246, 1); // inside the spread, a down-tick: a sell
+    e.trade(us(S) + 70_139, 18246.25, 19); // the quote rule would call it a buy
+    e.trade(us(S) + 90_000, 18246, 1); // inside the spread, a down-tick from the opening price: a sell (tick rule as before)
     e.reset(us(S) + 100_000);
     e.trade(us(S) + 110_000, 18246, 2); // after a reset without `live`: no side, a gap
-    expect(rec(e, S)).toMatchObject({ auctionVolume: 0, bv: 19, sv: 1, sidelessVolume: 2 });
+    expect(rec(e, S)).toMatchObject({ auctionVolume: 19, bv: 0, sv: 1, sidelessVolume: 2 });
+    expect(prints.slice(0, 2)).toEqual([[19, null, true], [1, "sell", false]]);
+  });
+
+  it("not without an L1 row in every minute from 17:00 CT to the first print (a hole may have held the real first print)", () => {
+    const { e } = opened();
+    e.quoteState(us(S) + 5_000, q(18245.75, 3, 18246.25, 4));
+    // Minute S + 1 has no L1 row; the first print comes at S + 2m.
+    e.trade(us(S + 2 * MIN) + 100, 18246, 5);
+    expect(rec(e, S + 2 * MIN)).toMatchObject({ auctionVolume: 0 });
+    // Every minute with a row: the same print is the opening print.
+    const { e: f } = opened();
+    f.quoteState(us(S) + 5_000, q(18245.75, 3, 18246.25, 4));
+    f.quoteState(us(S + MIN) + 5_000, q(18245.75, 2, 18246.25, 4));
+    f.trade(us(S + 2 * MIN) + 100, 18246, 5);
+    expect(rec(f, S + 2 * MIN)).toMatchObject({ auctionVolume: 5, sidelessVolume: 0, complete: true });
   });
 
   it("a given side (a converted live print) comes with live's verdict, used only for a print without a side", () => {
@@ -159,10 +174,24 @@ describe("the opening auction print (orderflow.ts#openingAuction on the inferred
     e.trade(us(S) + 70_139, 18246, 19);
     const c = e.carry();
     expect([c.open, c.liveSince]).toEqual([{ session: S, t: S + 70.139 }, S]);
+    // After 00:00 ET (05:00Z): an unsided print (no quote yet in this sketch, no price change) is a gap, not the open.
+    const mid = Date.parse("2024-03-06T05:00:00Z");
     const next = engine({ carry: c });
-    next.trade(us(S) + 70_139, 18246, 1); // (the same instant again: still the opening print)
-    next.trade(us(S) + 70_200, 18246, 1);
-    expect(rec(next, S)).toMatchObject({ auctionVolume: 1, sidelessVolume: 1 });
+    next.trade(us(mid) + 1_000, 18246, 3);
+    expect(rec(next, mid)).toMatchObject({ auctionVolume: 0, sidelessVolume: 3 });
+    // A restore that dropped the open still can't pass it for the open: the evening's minutes are not in this engine.
+    const dropped = engine({ carry: { ...c, open: null } });
+    dropped.trade(us(mid) + 1_000, 18246, 3);
+    expect(rec(dropped, mid)).toMatchObject({ auctionVolume: 0, sidelessVolume: 3 });
+    // No print before midnight (open null, data present since 17:00 CT): the engine has no L1 rows of the evening's
+    // minutes, so it can't show none was missed: a gap, never the open.
+    const quiet = opened().e;
+    quiet.quoteState(us(S) + 5_000, q(18245.75, 3, 18246.25, 4));
+    const qc = quiet.carry();
+    expect([qc.open, qc.liveSince]).toEqual([null, S]);
+    const after = engine({ carry: qc });
+    after.trade(us(mid) + 1_000, 18246, 2);
+    expect(rec(after, mid)).toMatchObject({ auctionVolume: 0, sidelessVolume: 2 });
   });
 });
 

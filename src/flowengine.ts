@@ -13,14 +13,19 @@ import { MINUTE_MS, addPrint, minuteOf, newBucket, ofiEvent, openingAuction, typ
  *   without a flag (its minute is incomplete). A side given with the event (a
  *   converted live print) is used as is.
  * - The opening auction print (orderflow.ts#openingAuction): the trading day's
- *   first print has no quote or trade before it, so it is never sided; it is
- *   matched in the opening auction, neither a buy nor a sell, and live's rule
- *   applies to the inferred sides: a sideless print at the exchange time (µs)
- *   of the first print at or after 17:00 CT, when the data is present from that
- *   trading-day start on (`live`, called by the store at a session stretch that
- *   starts at 18:00 ET; never at a 00:00 ET file boundary, mid-session), counts
- *   in volume only and is not a gap. Any other sideless print still is one. A
- *   converted live print comes with live's verdict (`trade`'s `auction`).
+ *   first print is matched in the opening auction, neither a buy nor a sell.
+ *   History has no flag, and a side inferred for it is not one: about 90% of
+ *   sessions have no quote or trade before it (no side), the rest a pre-open
+ *   quote the quote rule reads as if it were a touch. So live's rule runs as
+ *   if the print had no flag: the first print at or after 17:00 CT, and any
+ *   print at its exact exchange time (µs: history's resolution; live's is the
+ *   hub's ms), when the data is shown present from that trading-day start on
+ *   (`live` at or before it, called by the store at a session stretch that
+ *   starts at 18:00 ET, never at a 00:00 ET file boundary, mid-session; and an
+ *   L1 row in every minute from 17:00 CT to the print's), counts in volume
+ *   only, has no side and is not a gap. Any other sideless print still is one.
+ *   The tick rule's state after it is as before. A converted live print comes
+ *   with live's verdict (`trade`'s `auction`).
  * - Times: exchange time for everything (live times the book by receive time).
  *   Minutes are UTC, half-open; µs in, ms for the arithmetic (as live).
  * - Book: price-keyed (L2 ranks sit behind the touch): level 1 is the
@@ -280,17 +285,21 @@ export class FlowEngine {
     this.at(t);
     if (this.lastTrade !== null && price !== this.lastTrade) this.lastTick = price > this.lastTrade ? 1 : -1;
     this.lastTrade = price;
-    const s = side === undefined ? inferSide(price, this.before, this.lastTick) : side;
+    let s = side === undefined ? inferSide(price, this.before, this.lastTick) : side;
     const p = { t: t / 1000, price, size, side: s, ...(badTimestamp ? { badTimestamp: true } : {}) };
     let a = side === undefined ? false : auction && s === null;
     if (side === undefined) {
-      const o = openingAuction(this.open, p, (session) => this.liveSince !== null && this.liveSince <= session);
+      // No flag in history: the rule sees the print as unflagged, whatever side was inferred for it.
+      const o = openingAuction(this.open, { ...p, side: null }, (session, first) => this.liveFrom(session, first.t));
       this.open = o.open;
-      a = o.auction;
+      if (o.auction) {
+        a = true;
+        s = null;
+      }
     }
     this.onPrint?.(t, price, size, s, a);
     const b = this.bucket(t / 1000);
-    addPrint(b, a ? { ...p, auction: true } : p);
+    addPrint(b, a ? { ...p, side: null, auction: true } : p);
     b.l1Events += 1;
   }
 
@@ -300,6 +309,17 @@ export class FlowEngine {
    */
   live(ms: number): void {
     this.liveSince = ms;
+  }
+
+  /**
+   * The data shows everything since the trading-day start `session` (ms) up to a first print at `t` (ms): `live` at or
+   * before it, and an L1 row in every minute from it to the print's minute (a minute with none may be a hole that held
+   * the day's real first print).
+   */
+  private liveFrom(session: number, t: number): boolean {
+    if (this.liveSince === null || this.liveSince > session) return false;
+    for (let m = session; m < minuteOf(t); m += MINUTE_MS) if (!((this.buckets.get(m)?.l1Events ?? 0) > 0)) return false;
+    return true;
   }
 
   /** An L2 level's size after a change at `t` (µs); 0 removes it. */

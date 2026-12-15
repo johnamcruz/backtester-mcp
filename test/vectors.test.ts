@@ -23,14 +23,14 @@ const DIR = join(import.meta.dirname, "vectors", "projectx");
 import { PROJECTX_COMMIT } from "./flowvectors.js";
 export { PROJECTX_COMMIT };
 const SHA256: Record<string, string> = {
-  "bars-and-session.json": "b0a03202984474ddb6e73f6b8c2cab7a75e6a2b200937bbf016821d2cf743aeb",
+  "bars-and-session.json": "abb09f14607239a60a0e326b2940748d98ebf9093f520a542389abe537e22d87",
   "book-fields.json": "87b8d5a225ba406a867b6fa405b0e0700cdd9d32bdca1a31a2a8d3049a1b135e",
   "completeness.json": "c72edf1eabb9f92dd629f0deeb82e14f4ebc20d67582de2e2731d800f2212455",
   "level-flow.json": "853984267056cbe82383bd54d87332a0d9d06be094518636a232b7ce37fee2b9",
-  "opening-auction-late.json": "7eecb93c1ba8ad313c835dac14f6d56180d8ef730b65edaeea789d6560d8a764",
-  "opening-auction.json": "c4c0851b3bbb05a9dde2b9acfab255e56047cb5cb33f59309145fb4212ff51cb",
-  "rth-reads.json": "0e5d3182ace167d05b1d96c4ba2724c787503285d732d67b0e7b6cf1399082bc",
-  "stacked-runs.json": "eb6df259a83db0d1d7f6f3a24b6335c0bc3cf8bdc85e8a803490077e4eca0e12",
+  "opening-auction-late.json": "11b195c5d029e336a3163fa99b4faa7e103d9bfa33a27634af248b26c2a4c020",
+  "opening-auction.json": "2dab5e1e0d4803da49ab1c5dd6ec31b61b605ff9b0cae22326c4ad6decf706d5",
+  "rth-reads.json": "9694cdaa51c64d98549effd2c58073f1d816aa7d6f8154f7e346f6f2ba59d9a5",
+  "stacked-runs.json": "85c2503e55e9781c73005ff727aaf9b301f714f81ae11b1456522f4b820eb4f6",
   "trade-fields.json": "90f4521bf55447946694e64dbf6d4fa46b8009a430dab0daad1fe9ac12da98d8",
 };
 

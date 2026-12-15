@@ -18,7 +18,7 @@ import { Z, builtStore } from "./storefixture.js";
  * config/runner.json brokerFieldChars, brokerFieldsShown); with FTH_HARNESS_DIR set, the harness's own code checks them too.
  * With PROJECTX_MCP_DIR set, bars-parity.test.ts compares barFields with live's own function.
  */
-export const PX_BAR_FIELDS_COMMIT = "bb38764ef7852489ebdd171c6add9bfc9b83bd06"; // projectx-mcp fix/auction-print-side (flow.complete: the opening auction print); re-pin to its merge commit on main
+export const PX_BAR_FIELDS_COMMIT = "ed7e73d47f100357e36c9b6ad1d786a72395bb47"; // projectx-mcp fix/auction-print-side (flow.complete: the opening auction print); re-pin to its merge commit on main
 const VECTOR = join(import.meta.dirname, "vectors", "projectx-config", "bar-fields.json");
 const VECTOR_SHA256 = "ed0559fd8ff0ad386c44dbffa06846b5358bd773af09bdc1c371660e8dc42601";
 const VECTOR_SCHEMA = "projectx-bar-fields-vector/1";
