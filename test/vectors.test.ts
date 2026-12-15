@@ -29,6 +29,7 @@ const SHA256: Record<string, string> = {
   "level-flow.json": "853984267056cbe82383bd54d87332a0d9d06be094518636a232b7ce37fee2b9",
   "opening-auction-flagged.json": "ae6749d8a830b167200d141add14b5d082a13c59e1e536a617f3b87b69234174",
   "opening-auction-late.json": "11b195c5d029e336a3163fa99b4faa7e103d9bfa33a27634af248b26c2a4c020",
+  "opening-auction-mismatch.json": "655cc5c4a9c61fca517112eb93ae4083816e0f142fdb9d50df676cd56ee9b32c",
   "opening-auction-silence.json": "0be7d6e24ae2a278600c3493630d16fd6d6c8c33b9411cb52b6c0bacf321f278",
   "opening-auction-skipped.json": "213aa113f5e175fa5a3c632b2973f94a3fbcea8ec20e75145cb1c4137eba44b0",
   "opening-auction.json": "2dab5e1e0d4803da49ab1c5dd6ec31b61b605ff9b0cae22326c4ad6decf706d5",
@@ -84,8 +85,18 @@ const printFields = (call: number, row: number, why: string, size: number) =>
     ] as const
   ).map(([field, live, history]): Exception => ({ call, path: ["rows", row, field], live, history, why }));
 
-/** Every field where history can't match live, with the reason. Only completeness.json has any. */
+const MISMATCH = "17:00 CT's minute: the quote feed's session volume rose by 300 contracts the trade feed never delivered (the trade-feed cross-check); history has no quote-volume feed";
+/** Every field where history can't match live, with the reason. Only completeness.json and opening-auction-mismatch.json have any. */
 const EXCEPTIONS: Record<string, Exception[]> = {
+  "opening-auction-mismatch.json": [
+    { call: 2, path: ["rows", 0, "complete"], live: false, history: true, why: `22:00: ${MISMATCH}` },
+    { call: 2, path: ["rows", 0, "cumDelta"], live: null, history: 0, why: "follows from 22:00 being complete in history" },
+    { call: 2, path: ["rows", 1, "cumDelta"], live: null, history: 4, why: "follows from 22:00 being complete in history" },
+    { call: 2, path: ["cumulativeDelta", "value"], live: null, history: 4, why: "follows from 22:00 being complete in history" },
+    { call: 2, path: ["cumulativeDelta", "note"], live: "Unknown: not every minute since the session start (17:00 CT) is complete in live or recorded data.", history: undefined, why: "follows from 22:00 being complete in history" },
+    { call: 3, path: ["complete"], live: false, history: true, why: `${MISMATCH}: live does not let the opening print stand in a contradicted minute` },
+    { call: 3, path: ["note"], live: "Incomplete: a print in a band had no known aggressor side.", history: undefined, why: "follows from the same" },
+  ],
   "completeness.json": [
     { call: 1, path: ["rows", 2, "complete"], live: false, history: true, why: "22:04: a silence over 10 s between hub messages (receive-time liveness); history has no receive time and its data is there" },
     { call: 1, path: ["rows", 4, "complete"], live: false, history: true, why: "22:06: the quote feed's session volume rose with no print (the trade-feed cross-check); history has no quote-volume feed" },
@@ -120,7 +131,7 @@ const setAt = (o: any, path: Array<string | number>, v: unknown) => {
 };
 
 describe("projectx-mcp's golden order-flow vectors", () => {
-  it("are the seven documented scenarios, byte for byte the pinned copies", () => {
+  it("are the documented scenarios, byte for byte the pinned copies", () => {
     expect(files).toEqual(Object.keys(SHA256).sort());
     for (const f of files) {
       expect(sha(raw(f)), f).toBe(SHA256[f]);
@@ -165,7 +176,7 @@ describe("projectx-mcp's golden order-flow vectors", () => {
   it("the expected results of every served call are compared (none skipped by accident)", () => {
     const served = files.flatMap((f) => load(f).steps.filter((s) => "call" in s && !NOT_SERVED.has(s.call.tool)));
     const count = (tool: string) => served.filter((s) => "call" in s && s.call.tool === tool).length;
-    expect([count("get_order_flow"), count("get_footprint"), count("get_bars"), count("get_level_flow"), served.length]).toEqual([22, 2, 12, 8, 44]);
+    expect([count("get_order_flow"), count("get_footprint"), count("get_bars"), count("get_level_flow"), served.length]).toEqual([24, 2, 12, 10, 48]);
     expect(files.every((f) => expectedResults(load(f)).every((e) => e !== undefined))).toBe(true);
   });
 

@@ -33,7 +33,7 @@ import { LEVEL_FLOW, levelFlow, type LevelChange, type LevelPrint } from "../src
 
 export const VECTOR_SCHEMA = "projectx-orderflow-vector/1";
 /** The projectx-mcp commit the copies in test/vectors/projectx/ come from (README "Order flow"). */
-export const PROJECTX_COMMIT = "0c1199c5a34a2fc6f51f4e75929c61a2b07f0921"; // projectx-mcp fix/auction-print-side (the opening auction print); re-pin to its merge commit on main
+export const PROJECTX_COMMIT = "af6138d7958f10151201177e5b8f9c7047c09012"; // projectx-mcp fix/auction-print-side (the opening auction print); re-pin to its merge commit on main
 
 export type Step =
   | { at: number; hub: "trade" | "depth" | "quote"; contractId: string; payload: unknown }
@@ -235,7 +235,7 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
               const behind = Math.max(0, first.t - at);
               if (!last || last.to !== null || last.from + behind + 2_000 > s) return false;
               if (f.skippedTradeAt !== null && f.skippedTradeAt + behind + 2_000 > s) return false;
-              return !f.silences.some((g) => g.to > s);
+              return !f.silences.some((g) => g.to + behind > s);
             };
             const o = openingAuction(f.open, { t: ts.t, price: raw.price, size: raw.volume, side, ...(ts.bad ? { badTimestamp: true } : {}) }, liveFrom);
             f.open = o.open;
