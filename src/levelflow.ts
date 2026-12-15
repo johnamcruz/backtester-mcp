@@ -36,6 +36,8 @@ export interface LevelPrint {
   price: number;
   size: number;
   side: Side | null;
+  /** An opening auction print (orderflow.ts#openingAuction): no side, and not a gap. */
+  auction?: boolean;
 }
 
 /** One change of the visible size at a price; `reset` marks a book reset or a disconnect (side and price unused). */
@@ -141,7 +143,7 @@ export function levelEntry(input: LevelFlowInput, price: number, normal: LevelNo
     const inBand = Math.abs(k) <= bandTicks;
     const signed = pr.side === "buy" ? pr.size : pr.side === "sell" ? -pr.size : 0;
     if (inBand && pr.t <= asOf) {
-      if (pr.side === null && (pr.t >= since || pr.t > asOf - LEVEL_FLOW.longDeltaMs)) sideless = true;
+      if (pr.side === null && !pr.auction && (pr.t >= since || pr.t > asOf - LEVEL_FLOW.longDeltaMs)) sideless = true;
       if (pr.t > asOf - LEVEL_FLOW.longDeltaMs) d60 += signed;
       if (pr.t > asOf - LEVEL_FLOW.shortDeltaMs) d30 += signed;
     }
@@ -234,7 +236,7 @@ export function levelEntry(input: LevelFlowInput, price: number, normal: LevelNo
   };
 }
 
-/** Every price's values and the baselines; `sideless` when a print in a band had no side (the result is incomplete). */
+/** Every price's values and the baselines; `sideless` when a print in a band had no side and was not an opening auction print (the result is incomplete). */
 export function levelFlow(input: LevelFlowInput): { normal: LevelNormal; levels: LevelEntry[]; sideless: boolean } {
   const normal = levelNormal(input);
   const out = input.prices.map((price) => levelEntry(input, price, normal));

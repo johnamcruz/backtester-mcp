@@ -42,7 +42,8 @@ export function flowSourceContract(contractId: string): string {
 
 export const COMPLETE =
   "complete=true means: every minute of the bar is in the derived store's order flow, ended by the replay clock, with L1 data in it (a quote change or a trade), " +
-  "on the contract the bar belongs to (the roll table; not in an exception stretch), and every print sided. " +
+  "on the contract the bar belongs to (the roll table; not in an exception stretch), and every print sided or the session's opening auction print " +
+  "(the first print after 18:00 ET: matched in the auction, it has no side and counts in volume only). " +
   "Sides are inferred (the quote rule against the L1 quote in force strictly before the print, else the tick rule): history has no aggressor flag. " +
   "Times are exchange times. imbalance is null on days without L2 data. " +
   "ofiQuote is unvalidated: how history's L1 updates group into live's per-message book states is not calibrated yet. " +

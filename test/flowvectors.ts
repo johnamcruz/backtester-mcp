@@ -26,14 +26,14 @@
  * its start through its end, and it ended by the call.
  */
 import { FlowEngine } from "../src/flowengine.js";
-import { MINUTE_MS, cumulativeDeltas, footprintBar, minuteOf, newBucket, recordOf, rowOf, type MinuteRecord } from "../src/orderflow.js";
+import { MINUTE_MS, cumulativeDeltas, footprintBar, minuteOf, newBucket, openingAuction, recordOf, rowOf, type MinuteRecord, type SessionOpen } from "../src/orderflow.js";
 import { flowBars, flowRange, flowSourceContract, sessionReadFrom, spanMinutes } from "../src/flowtools.js";
 import { tradingDayStart } from "../src/risk.js";
 import { LEVEL_FLOW, levelFlow, type LevelChange, type LevelPrint } from "../src/levelflow.js";
 
 export const VECTOR_SCHEMA = "projectx-orderflow-vector/1";
 /** The projectx-mcp commit the copies in test/vectors/projectx/ come from (README "Order flow"). */
-export const PROJECTX_COMMIT = "dd907bb5ab7dcd376f007d0d22c9d1232d693fb8"; // projectx-mcp feat/stacked-run-volume (the stacked runs' volume); re-pin to its merge commit on main
+export const PROJECTX_COMMIT = "bb38764ef7852489ebdd171c6add9bfc9b83bd06"; // projectx-mcp fix/auction-print-side (the opening auction print); re-pin to its merge commit on main
 
 export type Step =
   | { at: number; hub: "trade" | "depth" | "quote"; contractId: string; payload: unknown }
@@ -142,7 +142,7 @@ class LiveBook {
 
 /** A normalized event (t in µs) and when it was received (ms). */
 type Ev =
-  | { k: "trade"; t: number; price: number; size: number; side: "buy" | "sell" | null; bad: boolean }
+  | { k: "trade"; t: number; price: number; size: number; side: "buy" | "sell" | null; bad: boolean; auction: boolean }
   | { k: "quote"; t: number; bid: number | null; bidSize: number | null; ask: number | null; askSize: number | null }
   | { k: "level"; t: number; side: "bid" | "ask"; price: number; size: number }
   | { k: "reset"; t: number }
@@ -165,6 +165,8 @@ interface Feed {
   /** Gaps over 10 s between hub messages (flowfeed.ts#touch) and the receive-minus-exchange delay of recent prints. */
   silences: Array<{ from: number; to: number }>;
   skews: number[];
+  /** The trading day's first print as live's feed saw it (flowfeed.ts#onTrade, orderflow.ts#openingAuction). */
+  open: SessionOpen | null;
 }
 
 /** What a conversion did that history can't (counted, for the test to list). */
@@ -181,7 +183,7 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
   let restBars: Array<Record<string, unknown> & { t: string }> = [];
   const results: unknown[] = [];
   const subscribe = (id: string, at: number) => {
-    if (!feeds.has(id)) feeds.set(id, { events: [], intervals: [{ from: at, to: null }], lastMsg: null, msgMinutes: new Set(), book: new LiveBook(), lvPrints: [], lvChanges: [], bookValidAt: null, levelSince: null, silences: [], skews: [] });
+    if (!feeds.has(id)) feeds.set(id, { events: [], intervals: [{ from: at, to: null }], lastMsg: null, msgMinutes: new Set(), book: new LiveBook(), lvPrints: [], lvChanges: [], bookValidAt: null, levelSince: null, silences: [], skews: [], open: null });
     return feeds.get(id) as Feed;
   };
   for (const step of v.steps) {
@@ -216,16 +218,25 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
           if (!isObj(raw) || !finite(raw.price) || !finite(raw.volume) || raw.volume <= 0 || raw.price <= 0) continue;
           const ts = parseTimestamp(raw.timestamp, at);
           const side = raw.type === 0 ? "buy" : raw.type === 1 ? "sell" : null;
-          f.events.push({ at, ev: { k: "trade", t: ts.t * 1000, price: raw.price, size: raw.volume, side, bad: ts.bad } });
-          // Live keeps a print for get_level_flow unless it is timed before the current live interval (a replay on resubscribe).
           const last = f.intervals.at(-1);
-          if (!(last && ts.t < (last.to === null ? last.from : last.to))) {
+          const replayed = !!last && ts.t < (last.to === null ? last.from : last.to);
+          // flowfeed.ts#onTrade: the opening auction rule on every print not replayed, with live's coverage (the current
+          // live interval opened at or before the trading-day start and is still up).
+          let auction = false;
+          if (!replayed) {
+            const o = openingAuction(f.open, { t: ts.t, price: raw.price, size: raw.volume, side, ...(ts.bad ? { badTimestamp: true } : {}) }, (s) => !!last && last.to === null && last.from <= s);
+            f.open = o.open;
+            auction = o.auction;
+          }
+          f.events.push({ at, ev: { k: "trade", t: ts.t * 1000, price: raw.price, size: raw.volume, side, bad: ts.bad, auction } });
+          // Live keeps a print for get_level_flow unless it is timed before the current live interval (a replay on resubscribe).
+          if (!replayed) {
             // flowfeed.ts#onTrade: the delay of a print with a usable time (the last 101), then the at-level history.
             if (!ts.bad) {
               f.skews.push(at - ts.t);
               if (f.skews.length > 101) f.skews.shift();
             }
-            if (f.levelSince !== null) f.lvPrints.push({ t: ts.t, price: raw.price, size: raw.volume, side });
+            if (f.levelSince !== null) f.lvPrints.push({ t: ts.t, price: raw.price, size: raw.volume, side, ...(auction ? { auction: true } : {}) });
           }
         }
       } else {
@@ -265,7 +276,7 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
     const evs = f.events.filter((e) => e.at <= now && e.ev.t <= now * 1000).map((e, i) => ({ ...e, i }));
     evs.sort((a, b) => a.ev.t - b.ev.t || a.i - b.i);
     for (const { ev } of evs) {
-      if (ev.k === "trade") engine.trade(ev.t, ev.price, ev.size, ev.side, ev.bad);
+      if (ev.k === "trade") engine.trade(ev.t, ev.price, ev.size, ev.side, ev.bad, ev.auction);
       else if (ev.k === "quote") engine.quoteState(ev.t, ev);
       else if (ev.k === "level") engine.level(ev.t, ev.side, ev.price, ev.size);
       else if (ev.k === "reset") engine.reset(ev.t);

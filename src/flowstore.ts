@@ -28,7 +28,7 @@ import { L1_COLUMNS, L2_COLUMNS, storeDir, writeAtomic, type DayFile, type Sourc
  */
 
 /** Bump when the computation or the file layout changes: the store's flow is then rebuilt. */
-export const FLOW_FORMAT = 4;
+export const FLOW_FORMAT = 5;
 /** NQ's tick: the book's price grid. */
 export const FLOW_TICK = 0.25;
 
@@ -63,7 +63,10 @@ export interface FlowColumns {
   ofiQuote: Array<number | null>;
   /** Time-weighted top-5 book imbalance; null on a day without L2. */
   imbalance: Array<number | null>;
+  /** Volume of prints with no side, opening auction prints excepted: above 0, the minute is incomplete. */
   sideless: number[];
+  /** Volume of opening auction prints (flowengine.ts; format 5): in `volume`, in no side, not a gap. */
+  auction: number[];
   /** L1 rows (quote changes and trades) in the minute: zero means no data. */
   l1Events: number[];
 }
@@ -144,7 +147,7 @@ export function computeFlowDay(day: DayFile, l1: Record<string, Float64Array> | 
   const { start: dayStart, end: dayEnd } = etDayBounds(day.date);
   const book = !!l2 && !!day.l2?.kept;
   // The day's prints with their sides, for the queue fill model's trade-time fills (tape.ts); only the ET day's own.
-  const onPrint = tape ? (tUs: number, price: number, size: number, side: "buy" | "sell" | null) => { if (tUs / 1000 >= dayStart && tUs / 1000 < dayEnd) tape.print(tUs, price, size, side); } : undefined;
+  const onPrint = tape ? (tUs: number, price: number, size: number, side: "buy" | "sell" | null, auction: boolean) => { if (tUs / 1000 >= dayStart && tUs / 1000 < dayEnd) tape.print(tUs, price, size, side, auction); } : undefined;
   const engine = new FlowEngine({ tick: FLOW_TICK, book, carry, onPrint });
   let q: L1State = carry ? { ...carry.quote } : { ...EMPTY_L1 };
   let i = 0;
@@ -152,6 +155,9 @@ export function computeFlowDay(day: DayFile, l1: Record<string, Float64Array> | 
   day.sessions.forEach(([a, b], r) => {
     if (!(r === 0 && carry && a === dayStart)) {
       engine.reset(a * 1000);
+      // The data is present from the stretch's start: at 18:00 ET that is the trading-day start (the opening auction
+      // rule's "live from the trading-day start"); at 00:00 ET without a carried state it is mid-session, and is not.
+      engine.live(a);
       q = { ...EMPTY_L1 };
     }
     if (l1) i = seek(l1.ts, a, i);
@@ -181,7 +187,7 @@ export function computeFlowDay(day: DayFile, l1: Record<string, Float64Array> | 
     if (b === dayEnd) engine.advance(endUs);
     else engine.reset(endUs);
   });
-  const m: FlowColumns = { t: [], bv: [], sv: [], volume: [], trades: [], vwap: [], high: [], low: [], maxPrint: [], sizes: [], vap: [], ofiQuote: [], imbalance: [], sideless: [], l1Events: [] };
+  const m: FlowColumns = { t: [], bv: [], sv: [], volume: [], trades: [], vwap: [], high: [], low: [], maxPrint: [], sizes: [], vap: [], ofiQuote: [], imbalance: [], sideless: [], auction: [], l1Events: [] };
   for (const bkt of [...engine.buckets.values()].sort((x, y) => x.t - y.t)) {
     if (bkt.t < dayStart || bkt.t >= dayEnd) continue;
     const r = recordOf(bkt, true);
@@ -199,6 +205,7 @@ export function computeFlowDay(day: DayFile, l1: Record<string, Float64Array> | 
     m.ofiQuote.push(r.ofiQuote);
     m.imbalance.push(book ? r.bookImbalance : null);
     m.sideless.push(r.sidelessVolume);
+    m.auction.push(r.auctionVolume);
     m.l1Events.push(bkt.l1Events);
   }
   const end = engine.carry();
@@ -279,7 +286,7 @@ export function flowSummary(dataDir: string, root: string, days: DayFile[], sche
  * when: it ended by the cutoff (nothing at or after the cutoff is read: a later
  * or partial minute is an empty, incomplete record), its day's flow is current,
  * it has L1 data, the roll table puts the data on `code` then and no exception
- * stretch covers it, and its prints are all sided. Minutes with no row are
+ * stretch covers it, and its prints are all sided (or opening auction prints). Minutes with no row are
  * absent (incomplete for bar flow).
  */
 export function flowRecords(
@@ -330,6 +337,7 @@ export function flowRecords(
         bookImbalance: m.imbalance[k],
         badTimestamps: 0,
         sidelessVolume: m.sideless[k],
+        auctionVolume: m.auction?.[k] ?? 0,
         complete: covered,
         source: "history",
       });

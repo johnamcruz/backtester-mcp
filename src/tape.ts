@@ -11,10 +11,11 @@ import type { EtDate } from "./calendar.js";
  * per contract root.
  *
  * Binary layout (gzip): a 4-byte little-endian header length, the header JSON ({ format, root, date, l1, prints }), then
- * the columns: t (Float64, ms), price (Float64), size (Uint32), side (Int8: 1 buy aggressor, -1 sell, 0 not inferred).
+ * the columns: t (Float64, ms), price (Float64), size (Uint32), side (Int8: 1 buy aggressor, -1 sell, 0 not inferred,
+ * 2 an opening auction print: no side, not a gap; format 2).
  */
 
-export const TAPE_FORMAT = 1;
+export const TAPE_FORMAT = 2;
 
 export interface TapeRef {
   file: string;
@@ -43,11 +44,11 @@ export class TapeWriter {
   private readonly size: number[] = [];
   private readonly side: number[] = [];
 
-  print(tUs: number, price: number, size: number, side: "buy" | "sell" | null): void {
+  print(tUs: number, price: number, size: number, side: "buy" | "sell" | null, auction = false): void {
     this.t.push(tUs / 1000);
     this.price.push(price);
     this.size.push(size);
-    this.side.push(side === "buy" ? 1 : side === "sell" ? -1 : 0);
+    this.side.push(side === "buy" ? 1 : side === "sell" ? -1 : auction ? 2 : 0);
   }
 
   get length(): number {

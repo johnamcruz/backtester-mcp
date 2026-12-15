@@ -23,6 +23,8 @@ export interface Print {
   side: Side | null;
   /** The exchange timestamp was unusable (live only; history always has one). */
   badTimestamp?: boolean;
+  /** An opening auction print (orderflow.ts#openingAuction): no side, matched in the auction. */
+  auction?: boolean;
 }
 
 /** One L1 (top of book) state (orderflow.ts#L1Event, without `source`: history's L1 is the exchange's top of book). */
@@ -66,7 +68,10 @@ export interface MinuteBucket {
   imbArea: number;
   imbMs: number;
   badTimestamps: number;
+  /** Volume of prints with no known aggressor side (opening auction prints excepted). */
   sidelessVolume: number;
+  /** Volume of opening auction prints: no side, counted in volume only, and not a gap in the minute. */
+  auctionVolume: number;
   /** History only: L1 rows (quote changes and trades) in the minute, the data-present fact for completeness. */
   l1Events: number;
 }
@@ -74,7 +79,7 @@ export interface MinuteBucket {
 export const minuteOf = (t: number) => Math.floor(t / MINUTE_MS) * MINUTE_MS;
 
 export function newBucket(t: number): MinuteBucket {
-  return { t: minuteOf(t), bv: 0, sv: 0, volume: 0, trades: 0, pv: 0, high: null, low: null, maxPrint: null, sizes: new Map(), vap: new Map(), ofiQuote: 0, ofiEvents: 0, imbArea: 0, imbMs: 0, badTimestamps: 0, sidelessVolume: 0, l1Events: 0 };
+  return { t: minuteOf(t), bv: 0, sv: 0, volume: 0, trades: 0, pv: 0, high: null, low: null, maxPrint: null, sizes: new Map(), vap: new Map(), ofiQuote: 0, ofiEvents: 0, imbArea: 0, imbMs: 0, badTimestamps: 0, sidelessVolume: 0, auctionVolume: 0, l1Events: 0 };
 }
 
 const key = (price: number) => Number(price.toFixed(10));
@@ -89,7 +94,8 @@ export function addPrint(b: MinuteBucket, p: Print): void {
   b.maxPrint = b.maxPrint === null ? p.size : Math.max(b.maxPrint, p.size);
   if (p.badTimestamp) b.badTimestamps += 1;
   if (!p.side) {
-    b.sidelessVolume += p.size;
+    if (p.auction) b.auctionVolume += p.size;
+    else b.sidelessVolume += p.size;
     return;
   }
   if (p.side === "buy") b.bv += p.size;
@@ -101,6 +107,36 @@ export function addPrint(b: MinuteBucket, p: Print): void {
   const v = b.vap.get(k) ?? [0, 0];
   v[p.side === "buy" ? 1 : 0] += p.size;
   b.vap.set(k, v);
+}
+
+/** The shortest time from one trading-day start to the next (a 24 h day shortened by a DST change). */
+const TRADING_DAY_MIN_MS = 23 * 3_600_000;
+
+/** The trading day's first print as one feed saw it (orderflow.ts#SessionOpen). */
+export interface SessionOpen {
+  /** The trading-day start (17:00 America/Chicago, `tradingDayStart`), ms. */
+  session: number;
+  /**
+   * Exchange time of the trading day's first print; null when the feed can't know it: its trade feed was not live
+   * from the trading-day start on, or that print's timestamp was unusable.
+   */
+  t: number | null;
+}
+
+/**
+ * orderflow.ts#openingAuction: whether `p` is an opening auction print, and the open state after it. An opening
+ * auction print is a print with no side whose exchange time is that of the trading day's first print (the first print
+ * at or after 17:00 CT), seen by a feed live from the trading-day start on (`liveFrom(session)`), with a usable
+ * timestamp; prints at that same exchange time are all of it. A print with a side keeps it. History's "live from the
+ * trading-day start" is its data present from the session's start (flowengine.ts#live).
+ */
+export function openingAuction(open: SessionOpen | null, p: Print, liveFrom: (session: number) => boolean): { open: SessionOpen | null; auction: boolean } {
+  // The next trading day starts at least 23 h after this one (a DST change): no calendar lookup on every print.
+  const same = open !== null && p.t < open.session + TRADING_DAY_MIN_MS;
+  const session = same ? open.session : tradingDayStart(new Date(p.t)).getTime();
+  if (open && session < open.session) return { open, auction: false };
+  const o = open && open.session === session ? open : { session, t: !p.badTimestamp && liveFrom(session) ? p.t : null };
+  return { open: o, auction: p.side === null && !p.badTimestamp && o.t !== null && p.t === o.t };
 }
 
 /** A minute in plain form (orderflow.ts#MinuteRecord). `source` is "history" here. */
@@ -122,6 +158,8 @@ export interface MinuteRecord {
   bookImbalance: number | null;
   badTimestamps: number;
   sidelessVolume: number;
+  /** Volume of opening auction prints (in `volume`, not in `bv`/`sv`). */
+  auctionVolume: number;
   complete: boolean;
   source: "history";
 }
@@ -129,7 +167,8 @@ export interface MinuteRecord {
 /**
  * The record of a minute (orderflow.ts#recordOf): `covered` is the source's
  * coverage verdict; the minute is complete only if, in addition, no timestamp
- * in it was unusable and every print had a known side.
+ * in it was unusable and every print had a known side or was an opening
+ * auction print.
  */
 export function recordOf(b: MinuteBucket, covered: boolean): MinuteRecord {
   return {
@@ -149,6 +188,7 @@ export function recordOf(b: MinuteBucket, covered: boolean): MinuteRecord {
     bookImbalance: b.imbMs > 0 ? b.imbArea / b.imbMs : null,
     badTimestamps: b.badTimestamps,
     sidelessVolume: b.sidelessVolume,
+    auctionVolume: b.auctionVolume,
     complete: covered && b.badTimestamps === 0 && b.sidelessVolume === 0,
     source: "history",
   };
@@ -172,6 +212,8 @@ export interface MinuteRow {
   bookImbalance: number | null;
   badTimestamps: number;
   sidelessVolume: number;
+  /** Volume of opening auction prints; present only when above 0. */
+  auctionVolume?: number;
   complete: boolean;
   cumDelta: number | null;
   source: "history";
@@ -205,6 +247,7 @@ export function rowOf(r: MinuteRecord, largePrint: number, cumDelta: number | nu
     bookImbalance: r.bookImbalance,
     badTimestamps: r.badTimestamps,
     sidelessVolume: r.sidelessVolume,
+    ...(r.auctionVolume > 0 ? { auctionVolume: r.auctionVolume } : {}),
     complete: r.complete,
     cumDelta,
     source: r.source,

@@ -11,6 +11,8 @@ import { runBuildStoreCli } from "../src/build-store.js";
 import type { L1Row, L2Row } from "./orderbook.js";
 import { flowBars } from "../src/flowtools.js";
 import { MIN, Z, builtStore, marchDays } from "./storefixture.js";
+import { cumulativeDeltas, type MinuteRecord } from "../src/orderflow.js";
+import { TAPE_FORMAT, TapeWriter, decodeTape } from "../src/tape.js";
 
 /** Columns as the parquet reader returns them (ts in µs) from rows with ms times. */
 function cols(rows: number[][], names: string[]): Record<string, Float64Array> {
@@ -92,7 +94,7 @@ describe("order flow of a store day", () => {
   it("stores each minute's volume at price (sided prints only) and flowRecords serves it, so a bar's poc and stacked fields can be read", () => {
     const { l1, l2 } = tuesday();
     const f = flowOf("2024-03-05", l1, l2);
-    expect(FLOW_FORMAT).toBe(4);
+    expect(FLOW_FORMAT).toBe(5);
     // T: a buy of 3 at the ask 18000.25 and a sell of 2 at the bid 18000: [price, bid-side (sell) volume, ask-side (buy) volume].
     expect(f.minutes.vap[f.minutes.t.indexOf(T)].sort((a, b) => a[0] - b[0])).toEqual([[18000, 2, 0], [18000.25, 0, 3]]);
     // T+1: the up-tick print inside the spread is a buy at 18000.5.
@@ -134,12 +136,14 @@ describe("order flow of a store day", () => {
       [T, 1, 18000.25, 6],
       [brk, 2, 18001, 4],
       [open + 1000, 2, 18000.25, 5],
+      [open + 2000, 2, 18000.25, 3],
     ];
     const f = flowOf("2024-03-05", l1, null);
     expect(f.minutes.t).not.toContain(brk);
     const k = f.minutes.t.indexOf(open);
-    // No quote and no previous print in the new session: the print has no side, so the minute is incomplete.
-    expect([f.minutes.bv[k], f.minutes.sv[k], f.minutes.sideless[k]]).toEqual([0, 0, 5]);
+    // No quote and no previous print in the new session: the first print (the opening auction print) and the next one at
+    // the same price have no side. The first is not a gap (auction); the second is: the minute is incomplete.
+    expect([f.minutes.bv[k], f.minutes.sv[k], f.minutes.auction[k], f.minutes.sideless[k]]).toEqual([0, 0, 5, 3]);
   });
 
   it("a day whose hours don't start at 00:00 ET starts fresh, even when given a state", () => {
@@ -153,8 +157,9 @@ describe("order flow of a store day", () => {
     expect(a.end.quote.ask).toBe(18000.25);
     // Sunday 18:00 ET (22:00Z after the DST change): a print at the old ask has no side in the new session.
     const open = Z("2024-03-10T22:00:00Z");
-    const b = computeFlowDay(dayFile("2024-03-10", 1, null), L1([[open + 1000, 2, 18000.25, 2]]), null, a.end);
-    expect(b.minutes.sideless[b.minutes.t.indexOf(open)]).toBe(2);
+    const b = computeFlowDay(dayFile("2024-03-10", 2, null), L1([[open + 1000, 2, 18000.25, 2], [open + 1500, 2, 18000.25, 1]]), null, a.end);
+    // The first (the opening auction print) is not a gap; the second print, unsided (no quote, no price change), is.
+    expect([b.minutes.auction[b.minutes.t.indexOf(open)], b.minutes.sideless[b.minutes.t.indexOf(open)]]).toEqual([2, 1]);
   });
 
   it("carries the engine over 00:00 ET into the next day of the session, and records the hashes", () => {
@@ -233,6 +238,21 @@ describe("minute records served (completeness and the replay clock)", () => {
   it("a minute with an unsided print is not complete", () => {
     const g = flowOf("2024-03-05", [[T + 1000, 2, 18000, 3]], null);
     expect(flowRecords(reader(g), summaryOf(g), NQ_SCHEDULE, "H24", T, T, T + 5 * MIN).byMinute.get(T)).toMatchObject({ sidelessVolume: 3, complete: false });
+  });
+
+  it("the 18:00 ET opening auction print: served complete with its auctionVolume; the session's cumulative delta is known", () => {
+    const open = Z("2024-03-05T23:00:00Z");
+    const g = flowOf("2024-03-05", [[open + 70, 2, 18246, 19], [open + 80, 0, 18245.75, 3], [open + 80, 1, 18246.25, 4], [open + 90, 2, 18246.25, 2]], null);
+    const r = flowRecords(reader(g), summaryOf(g), NQ_SCHEDULE, "H24", open, open, open + 5 * MIN).byMinute.get(open);
+    expect(r).toMatchObject({ auctionVolume: 19, sidelessVolume: 0, bv: 2, sv: 0, volume: 21, complete: true });
+    expect(cumulativeDeltas(new Map([[open, r as MinuteRecord]]), open, open).get(open)).toBe(2);
+    expect(g.minutes.auction[g.minutes.t.indexOf(open)]).toBe(19);
+    // The tape keeps it as side code 2 (format 2): no side, not a gap (levelstore.ts); a fill reads no aggressor in it.
+    const rows: L1Row[] = [[open + 70, 2, 18246, 19], [open + 75, 2, 18246, 1], [open + 80, 0, 18245.75, 3], [open + 80, 1, 18246.25, 4], [open + 90, 2, 18246.25, 2]];
+    const w = new TapeWriter();
+    computeFlowDay(dayFile("2024-03-05", rows.length, null), L1(rows), null, null, w);
+    const tape = decodeTape(w.encode("NQ", "2024-03-05", null));
+    expect([TAPE_FORMAT, tape.format, [...tape.side], [...tape.size]]).toEqual([2, 2, [2, 0, 1], [19, 1, 2]]);
   });
 
   it("an L2 gap day: imbalance null, still complete", () => {

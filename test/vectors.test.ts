@@ -27,6 +27,8 @@ const SHA256: Record<string, string> = {
   "book-fields.json": "87b8d5a225ba406a867b6fa405b0e0700cdd9d32bdca1a31a2a8d3049a1b135e",
   "completeness.json": "c72edf1eabb9f92dd629f0deeb82e14f4ebc20d67582de2e2731d800f2212455",
   "level-flow.json": "853984267056cbe82383bd54d87332a0d9d06be094518636a232b7ce37fee2b9",
+  "opening-auction-late.json": "7eecb93c1ba8ad313c835dac14f6d56180d8ef730b65edaeea789d6560d8a764",
+  "opening-auction.json": "c4c0851b3bbb05a9dde2b9acfab255e56047cb5cb33f59309145fb4212ff51cb",
   "rth-reads.json": "0e5d3182ace167d05b1d96c4ba2724c787503285d732d67b0e7b6cf1399082bc",
   "stacked-runs.json": "eb6df259a83db0d1d7f6f3a24b6335c0bc3cf8bdc85e8a803490077e4eca0e12",
   "trade-fields.json": "90f4521bf55447946694e64dbf6d4fa46b8009a430dab0daad1fe9ac12da98d8",
@@ -160,7 +162,7 @@ describe("projectx-mcp's golden order-flow vectors", () => {
   it("the expected results of every served call are compared (none skipped by accident)", () => {
     const served = files.flatMap((f) => load(f).steps.filter((s) => "call" in s && !NOT_SERVED.has(s.call.tool)));
     const count = (tool: string) => served.filter((s) => "call" in s && s.call.tool === tool).length;
-    expect([count("get_order_flow"), count("get_footprint"), count("get_bars"), count("get_level_flow"), served.length]).toEqual([12, 2, 10, 5, 29]);
+    expect([count("get_order_flow"), count("get_footprint"), count("get_bars"), count("get_level_flow"), served.length]).toEqual([16, 2, 12, 8, 38]);
     expect(files.every((f) => expectedResults(load(f)).every((e) => e !== undefined))).toBe(true);
   });
 

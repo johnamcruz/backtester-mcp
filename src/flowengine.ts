@@ -1,4 +1,4 @@
-import { MINUTE_MS, addPrint, minuteOf, newBucket, ofiEvent, type L1State, type MinuteBucket, type Side } from "./orderflow.js";
+import { MINUTE_MS, addPrint, minuteOf, newBucket, ofiEvent, openingAuction, type L1State, type MinuteBucket, type SessionOpen, type Side } from "./orderflow.js";
 
 /**
  * The history order-flow engine: per-minute buckets (orderflow.ts) from one
@@ -12,6 +12,15 @@ import { MINUTE_MS, addPrint, minuteOf, newBucket, ofiEvent, type L1State, type 
  *   the tick rule. A print the rules can't side has no side, as a live print
  *   without a flag (its minute is incomplete). A side given with the event (a
  *   converted live print) is used as is.
+ * - The opening auction print (orderflow.ts#openingAuction): the trading day's
+ *   first print has no quote or trade before it, so it is never sided; it is
+ *   matched in the opening auction, neither a buy nor a sell, and live's rule
+ *   applies to the inferred sides: a sideless print at the exchange time (µs)
+ *   of the first print at or after 17:00 CT, when the data is present from that
+ *   trading-day start on (`live`, called by the store at a session stretch that
+ *   starts at 18:00 ET; never at a 00:00 ET file boundary, mid-session), counts
+ *   in volume only and is not a gap. Any other sideless print still is one. A
+ *   converted live print comes with live's verdict (`trade`'s `auction`).
  * - Times: exchange time for everything (live times the book by receive time).
  *   Minutes are UTC, half-open; µs in, ms for the arithmetic (as live).
  * - Book: price-keyed (L2 ranks sit behind the touch): level 1 is the
@@ -86,13 +95,17 @@ export interface EngineCarry {
   book: boolean;
   /** No L2 level has arrived since a carry from a day without L2: the imbalance is null until one does. */
   awaitL2: boolean;
+  /** The trading day's first print as the engine saw it (the opening auction rule). */
+  open: SessionOpen | null;
+  /** Since when (ms) the data has been present without a reset (`live`); null: not stated since the last reset. */
+  liveSince: number | null;
 }
 
 export interface EngineOptions {
   /** Price grid of the book (NQ 0.25). */
   tick: number;
-  /** Called for every print with the side the engine gave it (inferred or given), in the data's order (tape.ts). */
-  onPrint?: (tUs: number, price: number, size: number, side: Side | null) => void;
+  /** Called for every print with the side the engine gave it (inferred or given) and whether it is an opening auction print, in the data's order (tape.ts). */
+  onPrint?: (tUs: number, price: number, size: number, side: Side | null, auction: boolean) => void;
   /**
    * L2 present (default true). False (an L2 gap day): the carried L2 levels are
    * dropped and the imbalance is over the touch alone, which only keeps
@@ -125,6 +138,8 @@ export class FlowEngine {
   private imb: number | null = null;
   private imbFrom = -Infinity;
   private awaitL2 = false;
+  private open: SessionOpen | null = null;
+  private liveSince: number | null = null;
   /** Highest bid / lowest ask tick index set since the last cleanup (bounds the levels through the touch). */
   private hiBid = -Infinity;
   private loAsk = Infinity;
@@ -155,6 +170,8 @@ export class FlowEngine {
     this.lastTick = c.lastTick;
     this.imb = c.imb;
     this.imbFrom = c.imbFrom;
+    this.open = c.open && { ...c.open };
+    this.liveSince = c.liveSince;
   }
 
   private bucket(ms: number): MinuteBucket {
@@ -256,17 +273,33 @@ export class FlowEngine {
 
   /**
    * A print at `t` (µs). `side` undefined: inferred from the quote in force
-   * strictly before `t` and the tick rule; given (null included): used as is.
+   * strictly before `t` and the tick rule, and the opening auction rule applied
+   * to it; given (null included): used as is, with `auction` (live's verdict).
    */
-  trade(t: number, price: number, size: number, side?: Side | null, badTimestamp = false): void {
+  trade(t: number, price: number, size: number, side?: Side | null, badTimestamp = false, auction = false): void {
     this.at(t);
     if (this.lastTrade !== null && price !== this.lastTrade) this.lastTick = price > this.lastTrade ? 1 : -1;
     this.lastTrade = price;
     const s = side === undefined ? inferSide(price, this.before, this.lastTick) : side;
-    this.onPrint?.(t, price, size, s);
+    const p = { t: t / 1000, price, size, side: s, ...(badTimestamp ? { badTimestamp: true } : {}) };
+    let a = side === undefined ? false : auction && s === null;
+    if (side === undefined) {
+      const o = openingAuction(this.open, p, (session) => this.liveSince !== null && this.liveSince <= session);
+      this.open = o.open;
+      a = o.auction;
+    }
+    this.onPrint?.(t, price, size, s, a);
     const b = this.bucket(t / 1000);
-    addPrint(b, { t: t / 1000, price, size, side: s, ...(badTimestamp ? { badTimestamp: true } : {}) });
+    addPrint(b, a ? { ...p, auction: true } : p);
     b.l1Events += 1;
+  }
+
+  /**
+   * The data is present from `ms` on (until the next reset): a session stretch's start. The opening auction rule's
+   * "the feed was live from the trading-day start" (orderflow.ts#openingAuction) is `live` at or before 17:00 CT.
+   */
+  live(ms: number): void {
+    this.liveSince = ms;
   }
 
   /** An L2 level's size after a change at `t` (µs); 0 removes it. */
@@ -325,6 +358,7 @@ export class FlowEngine {
     this.ofiPrev = null;
     this.lastTrade = null;
     this.lastTick = 0;
+    this.liveSince = null;
     this.dirty = true;
   }
 
@@ -352,6 +386,8 @@ export class FlowEngine {
       imbFrom: this.imbFrom,
       book: this.book,
       awaitL2: this.awaitL2,
+      open: this.open && { ...this.open },
+      liveSince: this.liveSince,
     };
   }
 }

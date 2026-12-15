@@ -84,6 +84,88 @@ describe("trade side inference (history has no aggressor flag)", () => {
   });
 });
 
+describe("the opening auction print (orderflow.ts#openingAuction on the inferred sides)", () => {
+  /** 2024-03-05 23:00Z: 18:00 ET, a trading-day start (17:00 CT). */
+  const S = Date.parse("2024-03-05T23:00:00Z");
+  /** An engine at a session stretch's start: reset, and the data present from `from` (the store's call). */
+  const opened = (from = S) => {
+    const prints: Array<[number, string | null, boolean]> = [];
+    const e = engine({ onPrint: (t, _p, size, side, auction) => void prints.push([size, side, auction]) });
+    e.reset(us(S));
+    e.live(from);
+    return { e, prints };
+  };
+
+  it("the trading day's first print, unsided, and every unsided print at its exchange time (µs): volume only, not a gap", () => {
+    const { e, prints } = opened();
+    e.trade(us(S) + 70_139, 18246, 19);
+    e.trade(us(S) + 70_139, 18246, 2);
+    e.quoteState(us(S) + 70_444, q(18245.75, 3, 18246.25, 4));
+    e.trade(us(S) + 80_000, 18246.25, 3); // at the ask: a buy
+    expect(rec(e, S)).toMatchObject({ auctionVolume: 21, sidelessVolume: 0, bv: 3, sv: 0, volume: 24, trades: 3, complete: true, high: 18246.25, low: 18246, maxPrint: 19 });
+    expect(prints).toEqual([[19, null, true], [2, null, true], [3, "buy", false]]);
+  });
+
+  it("a sideless print 1 µs after the opening print is a gap; the tick rule after the opening print is unchanged", () => {
+    const { e } = opened();
+    e.trade(us(S) + 70_139, 18246, 19);
+    e.trade(us(S) + 70_140, 18246, 1); // same price, no quote yet: no side, and not the opening print
+    e.trade(us(S) + 70_141, 18246.25, 2); // an up-tick from the opening print's price: a buy, as before
+    expect(rec(e, S)).toMatchObject({ auctionVolume: 19, sidelessVolume: 1, bv: 2, complete: false });
+  });
+
+  it("a delayed open: the first print 87 s after 18:00 ET is still the opening print, after a crossed pre-open quote", () => {
+    const { e } = opened();
+    e.quoteState(us(S) + 37_283_401, q(19000, 11, 18939.75, 1));
+    e.trade(us(S) + 87_140_023, 18956.5, 20); // crossed quote: no side from it, no tick yet
+    expect(rec(e, S + MIN)).toMatchObject({ auctionVolume: 20, sidelessVolume: 0, complete: true });
+  });
+
+  it("never without the data present from the trading-day start: a reset alone (00:00 ET without a carried state), or data from later", () => {
+    const e = engine();
+    e.reset(us(S));
+    e.trade(us(S) + 70_139, 18246, 19);
+    expect(rec(e, S)).toMatchObject({ auctionVolume: 0, sidelessVolume: 19, complete: false });
+    const { e: late } = opened(S + 1);
+    late.trade(us(S) + 70_139, 18246, 19);
+    expect(rec(late, S)).toMatchObject({ auctionVolume: 0, sidelessVolume: 19, complete: false });
+    // A reset ends what `live` stated: the next stretch needs its own.
+    const { e: r } = opened();
+    r.reset(us(S) + 10);
+    r.trade(us(S) + 70_139, 18246, 19);
+    expect(rec(r, S)).toMatchObject({ auctionVolume: 0, sidelessVolume: 19 });
+  });
+
+  it("a first print the rules side keeps its side, and a sideless print later is a gap", () => {
+    const { e } = opened();
+    e.quoteState(us(S) + 10, q(18245.75, 3, 18246.25, 4));
+    e.trade(us(S) + 70_139, 18246.25, 19); // at the ask: a buy
+    e.trade(us(S) + 90_000, 18246, 1); // inside the spread, a down-tick: a sell
+    e.reset(us(S) + 100_000);
+    e.trade(us(S) + 110_000, 18246, 2); // after a reset without `live`: no side, a gap
+    expect(rec(e, S)).toMatchObject({ auctionVolume: 0, bv: 19, sv: 1, sidelessVolume: 2 });
+  });
+
+  it("a given side (a converted live print) comes with live's verdict, used only for a print without a side", () => {
+    const { e } = opened();
+    e.trade(us(S) + 70_000, 18246, 19, null, false, true);
+    e.trade(us(S) + 71_000, 18246, 4, "buy", false, true);
+    e.trade(us(S) + 72_000, 18246, 1, null);
+    expect(rec(e, S)).toMatchObject({ auctionVolume: 19, bv: 4, sidelessVolume: 1 });
+  });
+
+  it("the open state and what `live` stated carry over 00:00 ET with the rest", () => {
+    const { e } = opened();
+    e.trade(us(S) + 70_139, 18246, 19);
+    const c = e.carry();
+    expect([c.open, c.liveSince]).toEqual([{ session: S, t: S + 70.139 }, S]);
+    const next = engine({ carry: c });
+    next.trade(us(S) + 70_139, 18246, 1); // (the same instant again: still the opening print)
+    next.trade(us(S) + 70_200, 18246, 1);
+    expect(rec(next, S)).toMatchObject({ auctionVolume: 1, sidelessVolume: 1 });
+  });
+});
+
 describe("quote OFI (Cont, Kukanov & Stoikov) from L1 states", () => {
   it("ofiEvent by hand, and null with a missing price or size", () => {
     // bid up a tick with 3 (+3), ask unchanged at 100.5 size 8 -> 6 (-6 + 8 = +2): e = 3 + 2 = 5
