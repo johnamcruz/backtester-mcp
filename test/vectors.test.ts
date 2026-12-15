@@ -27,8 +27,8 @@ const SHA256: Record<string, string> = {
   "book-fields.json": "87b8d5a225ba406a867b6fa405b0e0700cdd9d32bdca1a31a2a8d3049a1b135e",
   "completeness.json": "c72edf1eabb9f92dd629f0deeb82e14f4ebc20d67582de2e2731d800f2212455",
   "level-flow.json": "853984267056cbe82383bd54d87332a0d9d06be094518636a232b7ce37fee2b9",
-  "rth-reads.json": "e7c55484b37bc34d7ce2a3484143bf9853f345b6b855ad9d11f32126d43d4a35",
-  "stacked-runs.json": "7b2873c56b9f9b0a2c11c247d47092beb096acbf47ec228ce1a58d0cc8d2fdd0",
+  "rth-reads.json": "87a7d203294174e0741af14bfac2c7d4fd827d8146eb8b169647691bb998cd9d",
+  "stacked-runs.json": "b80ffa9be1bebbac23e3f200ef90d5540ea4793deeeee242daf0365dfa5f96f8",
   "trade-fields.json": "90f4521bf55447946694e64dbf6d4fa46b8009a430dab0daad1fe9ac12da98d8",
 };
 

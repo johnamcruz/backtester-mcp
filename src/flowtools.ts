@@ -138,7 +138,7 @@ export function flowBars<B extends { t: string }>(
     return found;
   };
   // The session's normal volume per minute before each in-reach bar (the stacked runs' VsNormal; flowtools.ts#withFlow), one pass for all of them.
-  const normals = sessionVolumeNormals(byMinute, reach);
+  const normals = sessionVolumeNormals(byMinute, reach, minutes);
   const out = bars.map((b) => {
     // A time that does not parse (NaN) finds no minutes: empty flow and null windows.
     const start = Date.parse(b.t);
