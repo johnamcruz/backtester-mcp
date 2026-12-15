@@ -150,6 +150,11 @@ describe("the opening auction print (orderflow.ts#openingAuction on the inferred
   it("not without an L1 row in every minute from 17:00 CT to the first print (a hole may have held the real first print)", () => {
     const { e } = opened();
     e.quoteState(us(S) + 5_000, q(18245.75, 3, 18246.25, 4));
+    // Minute S itself without an L1 row (the data starts a minute late): never the opening print.
+    const { e: g } = opened();
+    g.quoteState(us(S + MIN) + 5_000, q(18245.75, 3, 18246.25, 4));
+    g.trade(us(S + 2 * MIN) + 100, 18246, 5);
+    expect(rec(g, S + 2 * MIN)).toMatchObject({ auctionVolume: 0, sidelessVolume: 5 });
     // Minute S + 1 has no L1 row; the first print comes at S + 2m.
     e.trade(us(S + 2 * MIN) + 100, 18246, 5);
     expect(rec(e, S + 2 * MIN)).toMatchObject({ auctionVolume: 0 });

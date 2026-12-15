@@ -27,7 +27,10 @@ const SHA256: Record<string, string> = {
   "book-fields.json": "87b8d5a225ba406a867b6fa405b0e0700cdd9d32bdca1a31a2a8d3049a1b135e",
   "completeness.json": "c72edf1eabb9f92dd629f0deeb82e14f4ebc20d67582de2e2731d800f2212455",
   "level-flow.json": "853984267056cbe82383bd54d87332a0d9d06be094518636a232b7ce37fee2b9",
+  "opening-auction-flagged.json": "ae6749d8a830b167200d141add14b5d082a13c59e1e536a617f3b87b69234174",
   "opening-auction-late.json": "11b195c5d029e336a3163fa99b4faa7e103d9bfa33a27634af248b26c2a4c020",
+  "opening-auction-silence.json": "0be7d6e24ae2a278600c3493630d16fd6d6c8c33b9411cb52b6c0bacf321f278",
+  "opening-auction-skipped.json": "213aa113f5e175fa5a3c632b2973f94a3fbcea8ec20e75145cb1c4137eba44b0",
   "opening-auction.json": "2dab5e1e0d4803da49ab1c5dd6ec31b61b605ff9b0cae22326c4ad6decf706d5",
   "rth-reads.json": "9694cdaa51c64d98549effd2c58073f1d816aa7d6f8154f7e346f6f2ba59d9a5",
   "stacked-runs.json": "85c2503e55e9781c73005ff727aaf9b301f714f81ae11b1456522f4b820eb4f6",
@@ -162,7 +165,7 @@ describe("projectx-mcp's golden order-flow vectors", () => {
   it("the expected results of every served call are compared (none skipped by accident)", () => {
     const served = files.flatMap((f) => load(f).steps.filter((s) => "call" in s && !NOT_SERVED.has(s.call.tool)));
     const count = (tool: string) => served.filter((s) => "call" in s && s.call.tool === tool).length;
-    expect([count("get_order_flow"), count("get_footprint"), count("get_bars"), count("get_level_flow"), served.length]).toEqual([16, 2, 12, 8, 38]);
+    expect([count("get_order_flow"), count("get_footprint"), count("get_bars"), count("get_level_flow"), served.length]).toEqual([22, 2, 12, 8, 44]);
     expect(files.every((f) => expectedResults(load(f)).every((e) => e !== undefined))).toBe(true);
   });
 

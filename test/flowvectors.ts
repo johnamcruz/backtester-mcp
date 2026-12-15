@@ -33,7 +33,7 @@ import { LEVEL_FLOW, levelFlow, type LevelChange, type LevelPrint } from "../src
 
 export const VECTOR_SCHEMA = "projectx-orderflow-vector/1";
 /** The projectx-mcp commit the copies in test/vectors/projectx/ come from (README "Order flow"). */
-export const PROJECTX_COMMIT = "ed7e73d47f100357e36c9b6ad1d786a72395bb47"; // projectx-mcp fix/auction-print-side (the opening auction print); re-pin to its merge commit on main
+export const PROJECTX_COMMIT = "0c1199c5a34a2fc6f51f4e75929c61a2b07f0921"; // projectx-mcp fix/auction-print-side (the opening auction print); re-pin to its merge commit on main
 
 export type Step =
   | { at: number; hub: "trade" | "depth" | "quote"; contractId: string; payload: unknown }
@@ -167,6 +167,8 @@ interface Feed {
   skews: number[];
   /** The trading day's first print as live's feed saw it (flowfeed.ts#onTrade, orderflow.ts#openingAuction). */
   open: SessionOpen | null;
+  /** Receive time of the last trade message with an item skipped as malformed (flowfeed.ts skippedTradeAt). */
+  skippedTradeAt: number | null;
 }
 
 /** What a conversion did that history can't (counted, for the test to list). */
@@ -183,7 +185,7 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
   let restBars: Array<Record<string, unknown> & { t: string }> = [];
   const results: unknown[] = [];
   const subscribe = (id: string, at: number) => {
-    if (!feeds.has(id)) feeds.set(id, { events: [], intervals: [{ from: at, to: null }], lastMsg: null, msgMinutes: new Set(), book: new LiveBook(), lvPrints: [], lvChanges: [], bookValidAt: null, levelSince: null, silences: [], skews: [], open: null });
+    if (!feeds.has(id)) feeds.set(id, { events: [], intervals: [{ from: at, to: null }], lastMsg: null, msgMinutes: new Set(), book: new LiveBook(), lvPrints: [], lvChanges: [], bookValidAt: null, levelSince: null, silences: [], skews: [], open: null, skippedTradeAt: null });
     return feeds.get(id) as Feed;
   };
   for (const step of v.steps) {
@@ -215,11 +217,8 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
       if (step.hub === "quote") notes.quotesNotConverted++;
       else if (step.hub === "trade") {
         const items = asList(step.payload);
-        // flowfeed.ts#onTrade: a trade item skipped as malformed before the trading day's first print was seen.
-        if (items.some((raw) => !isObj(raw) || !finite(raw.price) || !finite(raw.volume) || raw.volume <= 0 || raw.price <= 0)) {
-          const session = tradingDayStart(new Date(at)).getTime();
-          if (!f.open || f.open.session < session) f.open = { session, t: null };
-        }
+        // flowfeed.ts#onTrade: the receive time of the last trade message with an item skipped as malformed.
+        if (items.some((raw) => !isObj(raw) || !finite(raw.price) || !finite(raw.volume) || raw.volume <= 0 || raw.price <= 0)) f.skippedTradeAt = at;
         for (const raw of items) {
           if (!isObj(raw) || !finite(raw.price) || !finite(raw.volume) || raw.volume <= 0 || raw.price <= 0) continue;
           const ts = parseTimestamp(raw.timestamp, at);
@@ -232,7 +231,12 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
           if (!replayed) {
             // flowfeed.ts#onTrade's liveFrom: the interval still up and opened FINALIZE_GRACE_MS (2 s) before the trading-day
             // start in exchange time (a clock behind the exchange's by the first print's negative delay), no silence since.
-            const liveFrom = (s: number, first: { t: number }) => !!last && last.to === null && last.from + Math.max(0, first.t - at) + 2_000 <= s && !f.silences.some((g) => g.to > s - 2_000);
+            const liveFrom = (s: number, first: { t: number }) => {
+              const behind = Math.max(0, first.t - at);
+              if (!last || last.to !== null || last.from + behind + 2_000 > s) return false;
+              if (f.skippedTradeAt !== null && f.skippedTradeAt + behind + 2_000 > s) return false;
+              return !f.silences.some((g) => g.to > s);
+            };
             const o = openingAuction(f.open, { t: ts.t, price: raw.price, size: raw.volume, side, ...(ts.bad ? { badTimestamp: true } : {}) }, liveFrom);
             f.open = o.open;
             auction = o.auction;
@@ -301,6 +305,22 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
     return out;
   }
 
+  /**
+   * flowfeed.ts#chained: an opening auction print stands in get_level_flow only when every minute from the trading-day
+   * start to its minute is complete (here: the converted coverage, as `records` decides it).
+   */
+  function chained(id: string, prints: LevelPrint[], now: number): LevelPrint[] {
+    if (!prints.some((p) => p.auction)) return prints;
+    return prints.map((p) => {
+      if (!p.auction) return p;
+      const session = tradingDayStart(new Date(p.t)).getTime();
+      const recs = records(id, session, minuteOf(p.t) - MINUTE_MS, now);
+      let ok = true;
+      for (let m = session; m < minuteOf(p.t); m += MINUTE_MS) if (!recs.get(m)?.complete) ok = false;
+      return ok ? p : { t: p.t, price: p.price, size: p.size, side: null };
+    });
+  }
+
   /** live flowfeed.ts#levelFlow over the converted feed: the same completeness rules and inputs. */
   function levelCall(a: Record<string, any>, now: number): unknown {
     const source = toLive(flowSourceContract(toBt(a.contractId)));
@@ -354,7 +374,7 @@ export function runVector(v: Vector): { results: unknown[]; notes: ConversionNot
       bandTicks,
       since,
       asOf,
-      prints: f.lvPrints.filter((p) => p.t >= start && p.t <= asOf),
+      prints: chained(source, f.lvPrints.filter((p) => p.t >= start && p.t <= asOf), now),
       // The approach only from a print inside the live interval covering start (flowfeed.ts#approachFrom).
       before: (() => {
         const p = [...f.lvPrints].reverse().find((x) => x.t <= since) ?? null;
