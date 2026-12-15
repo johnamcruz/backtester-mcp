@@ -7,6 +7,7 @@ import {
   cumulativeDeltas,
   flowWindow,
   rthCumulativeDeltas,
+  sessionVolumeNormals,
   rthWindow,
   type BarFlow,
   type BarReads,
@@ -136,11 +137,13 @@ export function flowBars<B extends { t: string }>(
     for (const x of sessions) if (x.start <= last) found = x;
     return found;
   };
+  // The session's normal volume per minute before each in-reach bar (the stacked runs' VsNormal; flowtools.ts#withFlow), one pass for all of them.
+  const normals = sessionVolumeNormals(byMinute, reach);
   const out = bars.map((b) => {
     // A time that does not parse (NaN) finds no minutes: empty flow and null windows.
     const start = Date.parse(b.t);
     const f = spanFlow(start);
-    const r = f.complete ? barReads(byMinute, start, minutes, f.vwap, reads.tick, cvd, rthCvd, inReach(start) ? sessionOf(lastOf(start)) : null) : { ...EMPTY_BAR_READS };
+    const r = f.complete ? barReads(byMinute, start, minutes, f.vwap, reads.tick, cvd, rthCvd, inReach(start) ? sessionOf(lastOf(start)) : null, normals.get(start) ?? null) : { ...EMPTY_BAR_READS };
     return { ...b, flow: { ...f, ...r, windows: Object.fromEntries(windows.map((n) => [String(n), flowWindow(spanFlow, start, span, n)])) } };
   });
   const sessionNote =

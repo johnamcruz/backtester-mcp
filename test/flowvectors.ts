@@ -33,7 +33,7 @@ import { LEVEL_FLOW, levelFlow, type LevelChange, type LevelPrint } from "../src
 
 export const VECTOR_SCHEMA = "projectx-orderflow-vector/1";
 /** The projectx-mcp commit the copies in test/vectors/projectx/ come from (README "Order flow"). */
-export const PROJECTX_COMMIT = "e51ae5026668f8a1eddabac14edd47db51172cee";
+export const PROJECTX_COMMIT = "c16b642c832d395bfe8d92c02e9e35d6d1014da4"; // projectx-mcp feat/stacked-run-volume (the stacked runs' volume); re-pin to its merge commit on main
 
 export type Step =
   | { at: number; hub: "trade" | "depth" | "quote"; contractId: string; payload: unknown }
