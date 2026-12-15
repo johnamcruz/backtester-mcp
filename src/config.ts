@@ -9,6 +9,12 @@ export interface Config {
   useStore: boolean;
   /** The order-book parquet folder (l1/, l2/) the store's events are read from; default: the one it was built from. */
   orderbookDir: string | null;
+  /**
+   * Where the order-book reads keep the page locations of the parquet row groups they read (parquet.ts, pageindex.ts),
+   * so a later process skips walking the page headers (BACKTESTER_PAGE_CACHE_DIR, default ~/.backtester-mcp/page-cache;
+   * "off": none). A cache only: deleting it costs a walk, never a value.
+   */
+  pageCacheDir: string | null;
   /** JSON file `{ "now": "<ISO>" }` the replay driver writes; re-read on every call. */
   clockFile: string | null;
   /** Fixed replay time when there is no clock file (BACKTESTER_NOW). */
@@ -178,10 +184,12 @@ export function loadConfig(env: Env = process.env): Config {
   const store = env.BACKTESTER_STORE?.trim().toLowerCase() || "on";
   if (store !== "on" && store !== "off") throw new Error(`BACKTESTER_STORE must be "on" or "off", got "${env.BACKTESTER_STORE}"`);
   const orderbookDir = env.BACKTESTER_ORDERBOOK_DIR?.trim();
+  const pageCache = env.BACKTESTER_PAGE_CACHE_DIR?.trim() || "~/.backtester-mcp/page-cache";
   return {
     dataDir: abs(expandHome(dataDir)),
     useStore: store === "on",
     orderbookDir: orderbookDir ? abs(expandHome(orderbookDir)) : null,
+    pageCacheDir: pageCache.toLowerCase() === "off" ? null : abs(expandHome(pageCache)),
     clockFile: clockFile ? abs(expandHome(clockFile)) : null,
     fixedNow,
     start,

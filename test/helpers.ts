@@ -66,6 +66,8 @@ export async function setup(opts: SetupOptions = {}) {
     BACKTESTER_STATE_DIR: join(dir, "state"),
     BACKTESTER_TRADING_ENABLED: "true",
     BACKTESTER_SLIPPAGE_TICKS: "1",
+    // Never the user's own page cache: one per test world.
+    BACKTESTER_PAGE_CACHE_DIR: join(dir, "page-cache"),
     ...opts.env,
   });
   const exchange = new ReplayExchange(config);

@@ -39,7 +39,7 @@ the ProjectX REST client.
 - `src/bars.ts`: CSV loading and aggregation of one-minute bars.
 - The derived store (raw contract-month bars for NQ/MNQ from the local L1/L2 order-book
   parquet; README "Local order-book data"): `src/calendar.ts` (ET days, Globex hours, the
-  quarterly roll rule), `src/parquet.ts` (hyparquet + node:zlib zstd, one row group at a
+  quarterly roll rule), `src/parquet.ts` (hyparquet + node:zlib zstd; a row range inside a row group reads only its pages, found from the page headers by `src/pageindex.ts`, which also keeps them in the page-location cache `BACKTESTER_PAGE_CACHE_DIR`; one row group at a
   time), `src/events.ts` (normalized trades, quotes, L2 changes; bars from trades),
   `src/rolltable.ts` + `src/rolltable-nq.ts` (the reviewed roll table: the only source of contract assignment; derived with `scripts/derive-roll-table.ts`),
   `src/holidays-cme.ts` (the reviewed CME holiday calendar: closures, early closes), `src/quarantine-nq.ts` (the reviewed
