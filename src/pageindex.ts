@@ -217,6 +217,8 @@ export interface PageCacheKey {
   mtimeMs: number;
   group: number;
   rows: number;
+  /** A hash of the row group's metadata in the file's footer (every chunk's offsets, sizes, value counts, encodings). */
+  meta: string;
 }
 
 /** One column chunk's cached pages: [offset, size with header, first row] each. */
@@ -228,7 +230,7 @@ export interface CachedChunk {
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 const bodyOf = (key: PageCacheKey, columns: Record<string, CachedChunk>) =>
-  JSON.stringify({ format: PAGE_CACHE_FORMAT, size: key.size, mtimeMs: key.mtimeMs, group: key.group, rows: key.rows, columns });
+  JSON.stringify({ format: PAGE_CACHE_FORMAT, size: key.size, mtimeMs: key.mtimeMs, group: key.group, rows: key.rows, meta: key.meta, columns });
 
 /** A cache file's text: the key, the chunks' pages, and a checksum of both. */
 export function encodePageCache(key: PageCacheKey, columns: Record<string, { start: number; end: number; pages: PageLocation[] }>): string {
@@ -241,10 +243,10 @@ export function encodePageCache(key: PageCacheKey, columns: Record<string, { sta
 /** The chunks of a cache file's text when it is whole (its checksum holds) and for `key`; null otherwise. Never throws. */
 export function decodePageCache(text: string, key: PageCacheKey): Record<string, CachedChunk> | null {
   try {
-    const f = JSON.parse(text) as { body?: { format?: unknown; size?: unknown; mtimeMs?: unknown; group?: unknown; rows?: unknown; columns?: unknown }; sum?: unknown };
+    const f = JSON.parse(text) as { body?: { format?: unknown; size?: unknown; mtimeMs?: unknown; group?: unknown; rows?: unknown; meta?: unknown; columns?: unknown }; sum?: unknown };
     const b = f.body;
     if (!b || typeof f.sum !== "string" || b.format !== PAGE_CACHE_FORMAT) return null;
-    if (b.size !== key.size || b.mtimeMs !== key.mtimeMs || b.group !== key.group || b.rows !== key.rows) return null;
+    if (b.size !== key.size || b.mtimeMs !== key.mtimeMs || b.group !== key.group || b.rows !== key.rows || b.meta !== key.meta) return null;
     const columns = b.columns as Record<string, CachedChunk>;
     if (!columns || typeof columns !== "object" || sha256(bodyOf(key, columns)) !== f.sum) return null;
     return columns;

@@ -168,7 +168,7 @@ describe("walkPages: the page locations of a column chunk without an offset inde
 });
 
 describe("the page-location cache: valid only for its key, whole, and fitting the chunk", () => {
-  const key = { size: 1_000, mtimeMs: 1_700_000_000_123.5, group: 3, rows: 30 };
+  const key = { size: 1_000, mtimeMs: 1_700_000_000_123.5, group: 3, rows: 30, meta: "ab12" };
   const pages = [
     { offset: 104n, compressed_page_size: 50, first_row_index: 0n },
     { offset: 154n, compressed_page_size: 46, first_row_index: 12n },
@@ -179,6 +179,7 @@ describe("the page-location cache: valid only for its key, whole, and fitting th
     const got = decodePageCache(text, key);
     expect(cachedPages(got!.ts, chunk)).toEqual(pages);
     for (const k of ["size", "mtimeMs", "group", "rows"] as const) expect(decodePageCache(text, { ...key, [k]: key[k] + 1 })).toBeNull();
+    expect(decodePageCache(text, { ...key, meta: "ab13" })).toBeNull();
     // Any change to the body breaks the checksum (a digit of a page offset here).
     expect(decodePageCache(text.replace("154", "155"), key)).toBeNull();
     expect(decodePageCache(text.slice(0, -5), key)).toBeNull();

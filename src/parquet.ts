@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import * as zlib from "node:zlib";
@@ -111,8 +111,8 @@ export class ParquetFile {
     };
     let fresh = todo.filter((c) => !this.pages.has(`${group}.${rows}.${c.meta_data!.path_in_schema[0]}`));
     // The cache first: a column whose cached pages fit its chunk now is not walked.
-    const key: PageCacheKey = { size: this.fileStat.size, mtimeMs: this.fileStat.mtimeMs, group, rows };
-    const cacheFile = this.pageCacheDir && fresh.length ? join(this.pageCacheDir, `${basename(this.path)}.${createHash("sha256").update(this.path).digest("hex").slice(0, 12)}.rg${group}.json`) : null;
+const key = this.cacheKey(group);
+    const cacheFile = fresh.length ? this.cacheFileOf(group) : null;
     let cached: Record<string, CachedChunk> | null = null;
     if (cacheFile) {
       try {
@@ -131,7 +131,12 @@ export class ParquetFile {
       });
     }
     const walked = fresh.length;
-    const fh = fresh.length ? await open(this.path, "r") : null;
+    let fh: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      fh = fresh.length ? await open(this.path, "r") : null;
+    } catch {
+      fh = null; // no walk: those columns are read whole
+    }
     try {
       // The columns' walks run side by side (each is a chain of small reads; a slow disk serves them together).
       await Promise.all(
@@ -182,6 +187,26 @@ export class ParquetFile {
     return Object.keys(out).length ? out : null;
   }
 
+  /** Drops the page locations of row group `group`, here and in the page-location cache (best effort). */
+  private forgetPages(group: number): void {
+    for (const k of [...this.pages.keys()]) if (k.startsWith(`${group}.`)) this.pages.delete(k);
+    const f = this.cacheFileOf(group);
+    if (f) rmSync(f, { force: true });
+  }
+
+  /** What a page-location cache file of row group `group` must match: the file's size and mtime, the group, its rows and its metadata. */
+  cacheKey(group: number): PageCacheKey {
+    const g = this.metadata.row_groups[group];
+    const meta = createHash("sha256")
+      .update(JSON.stringify(g, (_k, v) => (typeof v === "bigint" ? `${v}n` : v instanceof Uint8Array ? Buffer.from(v).toString("hex") : v)))
+      .digest("hex");
+    return { size: this.fileStat.size, mtimeMs: this.fileStat.mtimeMs, group, rows: Number(g.num_rows), meta };
+  }
+
+  private cacheFileOf(group: number): string | null {
+    return this.pageCacheDir ? join(this.pageCacheDir, `${basename(this.path)}.${createHash("sha256").update(this.path).digest("hex").slice(0, 12)}.rg${group}.json`) : null;
+  }
+
   /** Column names of the file's schema (top level). */
   get columnNames(): string[] {
     return this.metadata.schema.slice(1).map((s) => s.name);
@@ -222,6 +247,7 @@ export class ParquetFile {
     const narrowed = rowStart > g.rowStart || rowEnd < g.rowStart + g.rows;
     const pages = narrowed ? await this.pageLocations(group, columns) : null;
     const pageLocationsByGroup = pages ? this.metadata.row_groups.map((_, i) => (i === group ? pages : {})) : undefined;
+    const filled: Record<string, number> = {};
     const run = (byGroup: typeof pageLocationsByGroup) =>
       parquetRead({
         ...(byGroup ? ({ pageLocationsByGroup: byGroup } as object) : {}),
@@ -238,14 +264,23 @@ export class ParquetFile {
           const lo = Math.max(cs, rowStart);
           const hi = Math.min(cs + columnData.length, rowEnd);
           for (let r = lo; r < hi; r++) dst[r - rowStart] = Number(columnData[r - cs] as number | bigint);
+          if (hi > lo) filled[columnName] = (filled[columnName] ?? 0) + (hi - lo);
         },
       });
+    let ok = true;
     try {
       await run(pageLocationsByGroup);
+      // Every row asked must have been decoded exactly once.
+      ok = columns.every((c) => filled[c] === rowEnd - rowStart);
     } catch (e) {
       if (!pageLocationsByGroup) throw e;
-      // Pages that don't decode (a cache that lied, a file changed under us): the whole chunks, as without them.
+      ok = false;
+    }
+    if (!ok) {
+      // Pages that don't decode, or don't cover the rows (a cache that lied, a file changed under us): the whole chunks,
+      // as without them; the group's page locations are forgotten (in memory and in the cache) so they are walked again.
       for (const c of columns) out[c].fill(0);
+      this.forgetPages(group);
       await run(undefined);
     }
     return out;

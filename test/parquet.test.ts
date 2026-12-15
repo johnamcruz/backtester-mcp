@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { parquetWriteFile } from "hyparquet-writer";
@@ -197,6 +197,18 @@ describe("the page-location cache on disk", () => {
     const e2 = await ParquetFile.open(path, { pageCacheDir: other });
     same(await e2.read(1, COLS, 1_500, 2_200), want);
     expect([e2.pagesWalked, e2.pagesCached]).toEqual([0, 3]);
+    // A file of the same name in another folder, sharing the cache folder: its own cache file and values.
+    mkdirSync(join(dir, "b"));
+    const twin = join(dir, "b", "a.parquet");
+    file(twin, ROWS + 300);
+    const t1 = await ParquetFile.open(twin, { pageCacheDir: cache });
+    same(await t1.read(1, COLS, 1_500, 2_200), await truth(twin, 1_500, 2_200));
+    expect(t1.pagesWalked).toBe(3);
+    const t2 = await ParquetFile.open(twin, { pageCacheDir: cache });
+    await t2.read(1, COLS, 1_500, 2_200);
+    const p2 = await ParquetFile.open(path, { pageCacheDir: cache });
+    await p2.read(1, COLS, 1_500, 2_200);
+    expect([t2.pagesCached, p2.pagesCached]).toEqual([3, 3]);
     // Without a folder nothing is kept.
     const d = await ParquetFile.open(path);
     await d.read(1, COLS, 1_500, 2_200);
@@ -243,7 +255,6 @@ describe("the page-location cache on disk", () => {
     // them and falls back to the whole chunks.
     const f0 = await ParquetFile.open(path);
     const rows = Number(f0.metadata.row_groups[1].num_rows);
-    const st = statSync(path);
     const lies: Record<string, { start: number; end: number; pages: Array<{ offset: bigint; compressed_page_size: number; first_row_index: bigint }> }> = {};
     for (const c of f0.metadata.row_groups[1].columns) {
       const m = c.meta_data!;
@@ -252,12 +263,37 @@ describe("the page-location cache on disk", () => {
       const mid = start + Math.floor((end - start) / 2) + 3;
       lies[m.path_in_schema[0]] = { start, end, pages: [{ offset: BigInt(start), compressed_page_size: mid - start, first_row_index: 0n }, { offset: BigInt(mid), compressed_page_size: end - mid, first_row_index: BigInt(Math.floor(rows / 2)) }] };
     }
-    writeFileSync(cf, encodePageCache({ size: st.size, mtimeMs: st.mtimeMs, group: 1, rows }, lies));
+    writeFileSync(cf, encodePageCache(f0.cacheKey(1), lies));
     // Rows inside the second (lying) page only: decoding starts mid-page and fails.
     const want2 = await truth(path, Math.floor(rows / 2) + 100, 4_321);
     const l = await ParquetFile.open(path, { pageCacheDir: cache });
     same(await l.read(1, COLS, Math.floor(rows / 2) + 100, 4_321), want2);
     expect(l.pagesCached).toBe(3);
+    // The lie is dropped: the same instance and a later process walk the pages again (and the cache is rewritten).
+    expect(existsSync(cf)).toBe(false);
+    same(await l.read(1, COLS, Math.floor(rows / 2) + 100, 4_321), want2);
+    expect(l.pagesWalked).toBe(3);
+    const l2 = await ParquetFile.open(path, { pageCacheDir: cache });
+    same(await l2.read(1, COLS, Math.floor(rows / 2) + 100, 4_321), want2);
+    expect([l2.pagesWalked, l2.pagesCached]).toEqual([0, 3]);
+    // Pages that decode but don't cover the rows asked (the last page's first row told 5 too early: true offsets, so it
+    // decodes, but the range's last 5 rows get nothing): counted short, read whole, same values.
+    const real = (await (await ParquetFile.open(path)).pageLocations(1, COLS))!;
+    const short: typeof lies = {};
+    for (const c of f0.metadata.row_groups[1].columns) {
+      const m = c.meta_data!;
+      const start = Number(m.dictionary_page_offset || m.data_page_offset);
+      const pg = real[m.path_in_schema[0]];
+      expect(Number(pg[pg.length - 1].first_row_index) - Number(pg[pg.length - 2].first_row_index)).toBeGreaterThan(5);
+      short[m.path_in_schema[0]] = { start, end: start + Number(m.total_compressed_size), pages: pg.map((x, i) => (i === pg.length - 1 ? { ...x, first_row_index: x.first_row_index - 5n } : x)) };
+    }
+    const lastStart = Math.max(...Object.values(real).map((pg) => Number(pg[pg.length - 1].first_row_index)));
+    writeFileSync(cf, encodePageCache(f0.cacheKey(1), short));
+    const want3 = await truth(path, Math.max(lastStart, rows - 20), rows);
+    const sh = await ParquetFile.open(path, { pageCacheDir: cache });
+    same(await sh.read(1, COLS, Math.max(lastStart, rows - 20), rows), want3);
+    expect(sh.pagesCached).toBe(3);
+    expect(existsSync(cf)).toBe(false);
     // A cache folder that can't be made (a file in its place): no cache, same values.
     const blocked = join(dir, "blocked");
     writeFileSync(blocked, "x");
