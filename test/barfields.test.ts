@@ -18,9 +18,9 @@ import { Z, builtStore } from "./storefixture.js";
  * config/runner.json brokerFieldChars, brokerFieldsShown); with FTH_HARNESS_DIR set, the harness's own code checks them too.
  * With PROJECTX_MCP_DIR set, bars-parity.test.ts compares barFields with live's own function.
  */
-export const PX_BAR_FIELDS_COMMIT = "7fa0c6875c7291421422b76232236997a3d83764"; // projectx-mcp feat/stacked-run-volume (the four stacked-run words); re-pin to its merge commit on main
+export const PX_BAR_FIELDS_COMMIT = "dd907bb5ab7dcd376f007d0d22c9d1232d693fb8"; // projectx-mcp feat/stacked-run-volume (the four stacked-run words); re-pin to its merge commit on main
 const VECTOR = join(import.meta.dirname, "vectors", "projectx-config", "bar-fields.json");
-const VECTOR_SHA256 = "762f194df70a190d8024c25190ba12643737c368a2bd47f928edce758e4b465d";
+const VECTOR_SHA256 = "906eb113175889e55714badc4ce7b016935cdd2a27020b7f8ddf3c3cbe71b2e5";
 const VECTOR_SCHEMA = "projectx-bar-fields-vector/1";
 
 const PATH = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*$/;
@@ -125,12 +125,12 @@ describe("barFields", () => {
 
 describe("barFields: the entries, their order, their lengths (live's pins)", () => {
   const ORDER = ["flow.delta", "flow.cvd", "flow.rthCvd", "flow.stackedBuy", "flow.stackedSell", "flow.poc", "flow.ofiTrade", "flow.ofiQuote", "flow.largeBuy", "flow.largeSell", "flow.complete",
-    // After the eleven the harness prints by default (brokerFieldsShown 11): the stacked runs' volume and ratio (live 7fa0c68).
+    // After the eleven the harness prints by default (brokerFieldsShown 11): the stacked runs' volume and ratio (live dd907bb).
     "flow.stackedBuyVolume", "flow.stackedBuyVsNormal", "flow.stackedSellVolume", "flow.stackedSellVsNormal", "flow.normalMinutes"];
   it("are sixteen, in live's order (flow.ofiQuote right after flow.ofiTrade, flow.complete before the five stacked-run volume fields), with live's word lengths at threshold 10", () => {
     expect(Object.keys(barFields(10))).toEqual(ORDER);
     expect(Object.keys(publicConfig(loadConfig(base)).barFields)).toEqual(ORDER);
-    expect(Object.values(barFields(10)).map((e) => e.meaning.length)).toEqual([173, 237, 232, 204, 206, 182, 247, 236, 150, 151, 134, 190, 221, 189, 222, 199]);
+    expect(Object.values(barFields(10)).map((e) => e.meaning.length)).toEqual([173, 237, 232, 204, 206, 182, 247, 236, 150, 151, 134, 237, 246, 236, 247, 229]);
     for (const c of load().cases) expect(Object.keys(c.barFields)).toEqual(ORDER);
   });
 
