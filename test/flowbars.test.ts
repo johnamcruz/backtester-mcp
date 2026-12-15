@@ -41,7 +41,7 @@ describe("get_bars order flow", () => {
       // 14:30Z is 08:30 CT: rthCvd counts from there; the session before it has no data in the fixture, so cvd is unknown. Prints 18000 (buy 1), 18001.5 (buy 1), 17999.25 (sell 1): all tie at 1, the one nearest the vwap 18000.25 is 18000; no run of imbalances.
       cvd: null, rthCvd: 1, poc: 18000, stackedBuy: 0, stackedBuyLow: null, stackedBuyHigh: null, stackedSell: 0, stackedSellLow: null, stackedSellHigh: null,
       // No run: 0 contracts; no session minutes before the bar in the fixture, so no baseline.
-      stackedBuyVolume: 0, stackedBuyVsNormal: null, stackedSellVolume: 0, stackedSellVsNormal: null,
+      stackedBuyVolume: 0, stackedBuyVsNormal: null, stackedSellVolume: 0, stackedSellVsNormal: null, normalMinutes: 0,
       windows: { "2": { ofiTrade: null, delta: null }, "3": { ofiTrade: null, delta: null } },
     });
     expect(mnq.bars[1].flow).toMatchObject({ bv: 1, sv: 0, delta: 1, complete: true, windows: { "2": { ofiTrade: 0.5, delta: 2 }, "3": { ofiTrade: null, delta: null } } });

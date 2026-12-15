@@ -23,12 +23,12 @@ const DIR = join(import.meta.dirname, "vectors", "projectx");
 import { PROJECTX_COMMIT } from "./flowvectors.js";
 export { PROJECTX_COMMIT };
 const SHA256: Record<string, string> = {
-  "bars-and-session.json": "2388e9da84332be3908e10c38d7b4a0f221685fbd795f3110b1b97df91c761b2",
+  "bars-and-session.json": "b0a03202984474ddb6e73f6b8c2cab7a75e6a2b200937bbf016821d2cf743aeb",
   "book-fields.json": "87b8d5a225ba406a867b6fa405b0e0700cdd9d32bdca1a31a2a8d3049a1b135e",
   "completeness.json": "c72edf1eabb9f92dd629f0deeb82e14f4ebc20d67582de2e2731d800f2212455",
   "level-flow.json": "853984267056cbe82383bd54d87332a0d9d06be094518636a232b7ce37fee2b9",
-  "rth-reads.json": "87a7d203294174e0741af14bfac2c7d4fd827d8146eb8b169647691bb998cd9d",
-  "stacked-runs.json": "b80ffa9be1bebbac23e3f200ef90d5540ea4793deeeee242daf0365dfa5f96f8",
+  "rth-reads.json": "0e5d3182ace167d05b1d96c4ba2724c787503285d732d67b0e7b6cf1399082bc",
+  "stacked-runs.json": "eb6df259a83db0d1d7f6f3a24b6335c0bc3cf8bdc85e8a803490077e4eca0e12",
   "trade-fields.json": "90f4521bf55447946694e64dbf6d4fa46b8009a430dab0daad1fe9ac12da98d8",
 };
 
