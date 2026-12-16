@@ -18,7 +18,7 @@ import { Z, builtStore } from "./storefixture.js";
  * config/runner.json brokerFieldChars, brokerFieldsShown); with FTH_HARNESS_DIR set, the harness's own code checks them too.
  * With PROJECTX_MCP_DIR set, bars-parity.test.ts compares barFields with live's own function.
  */
-export const PX_BAR_FIELDS_COMMIT = "99fa72b86f7e46de087339d7b5b9509a834518af"; // projectx-mcp feat/stack-zone-and-recent-volume (seven entries appended: the stack zone, the smallest ratios, volumeVsRecent); re-pin to its merge commit on main
+export const PX_BAR_FIELDS_COMMIT = "b59b8bbbee5f76f7a953f3021b526c30af20579a"; // projectx-mcp feat/stack-zone-and-recent-volume (seven entries appended: the stack zone, the smallest ratios, volumeVsRecent); re-pin to its merge commit on main
 const VECTOR = join(import.meta.dirname, "vectors", "projectx-config", "bar-fields.json");
 const VECTOR_SHA256 = "124cdbd5e3a0b9928f32a7f1e878182f58c6b45499c76bccf1f845aa63c9007c";
 const VECTOR_SCHEMA = "projectx-bar-fields-vector/1";
@@ -127,7 +127,7 @@ describe("barFields: the entries, their order, their lengths (live's pins)", () 
   const ORDER = ["flow.delta", "flow.cvd", "flow.rthCvd", "flow.stackedBuy", "flow.stackedSell", "flow.poc", "flow.ofiTrade", "flow.ofiQuote", "flow.largeBuy", "flow.largeSell", "flow.complete",
     // After the eleven the harness prints by default (brokerFieldsShown 11): the stacked runs' volume and ratio (live dd907bb).
     "flow.stackedBuyVolume", "flow.stackedBuyVsNormal", "flow.stackedSellVolume", "flow.stackedSellVsNormal", "flow.normalMinutes",
-    // Appended after those (live 99fa72b): the stack zone, the runs' smallest ratios and the volume against the recent bars.
+    // Appended after those (live b59b8bb): the stack zone, the runs' smallest ratios and the volume against the recent bars.
     "flow.stackedBuyLow", "flow.stackedBuyHigh", "flow.stackedSellLow", "flow.stackedSellHigh", "flow.stackedBuyMinRatio", "flow.stackedSellMinRatio", "flow.volumeVsRecent"];
   it("are twenty-three, in live's order (flow.ofiQuote right after flow.ofiTrade, flow.complete before the five stacked-run volume fields, the seven new ones last), with live's word lengths at threshold 10", () => {
     expect(Object.keys(barFields(10))).toEqual(ORDER);
