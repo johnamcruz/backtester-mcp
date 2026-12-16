@@ -42,6 +42,8 @@ describe("get_bars order flow", () => {
       cvd: null, rthCvd: 1, poc: 18000, stackedBuy: 0, stackedBuyLow: null, stackedBuyHigh: null, stackedSell: 0, stackedSellLow: null, stackedSellHigh: null,
       // No run: 0 contracts; no session minutes before the bar in the fixture, so no baseline.
       stackedBuyVolume: 0, stackedBuyVsNormal: null, stackedSellVolume: 0, stackedSellVsNormal: null, normalMinutes: 0,
+      // No run: no smallest ratio; the fixture has no minute in the 10 spans before the bar: no volumeVsRecent.
+      stackedBuyMinRatio: null, stackedSellMinRatio: null, volumeVsRecent: null,
       windows: { "2": { ofiTrade: null, delta: null }, "3": { ofiTrade: null, delta: null } },
     });
     expect(mnq.bars[1].flow).toMatchObject({ bv: 1, sv: 0, delta: 1, complete: true, windows: { "2": { ofiTrade: 0.5, delta: 2 }, "3": { ofiTrade: null, delta: null } } });
@@ -167,8 +169,10 @@ describe("flow tool helpers", () => {
   it("span, range and plain flow", () => {
     expect([spanMinutes("minute", 5), spanMinutes("hour", 2), spanMinutes("day", 1), spanMinutes("week", 1)]).toEqual([5, 120, null, null]);
     const bars = [{ t: "2024-03-07T14:30:00.000Z" }, { t: "2024-03-07T14:35:00.000Z" }, { t: "bad" }];
-    // Windows of 3 reach two spans before the first bar; the last bar's span ends 4 minutes after its start.
-    expect(flowRange(bars, 5, [3, 1])).toEqual({ from: Z("2024-03-07T14:20:00Z"), to: Z("2024-03-07T14:39:00Z") });
+    // volumeVsRecent reaches 10 spans before the first bar (deeper than windows of 3, two spans); the last bar's span ends 4 minutes after its start.
+    expect(flowRange(bars, 5, [3, 1])).toEqual({ from: Z("2024-03-07T13:40:00Z"), to: Z("2024-03-07T14:39:00Z") });
+    // A window deeper than 10 bars reaches its own depth.
+    expect(flowRange(bars, 5, [12])).toEqual({ from: Z("2024-03-07T13:35:00Z"), to: Z("2024-03-07T14:39:00Z") });
     expect(flowRange([{ t: "bad" }], 5, [])).toBeNull();
     expect(plainFlow([{ t: "x" }], [2])[0].flow).toMatchObject({ complete: false, bv: null, windows: { "2": { ofiTrade: null, delta: null } } });
   });

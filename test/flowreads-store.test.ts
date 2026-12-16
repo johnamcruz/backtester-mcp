@@ -270,3 +270,37 @@ describe("the session read-back of get_bars is what gives small calls their cvd 
     expect(before.orderFlow.note).not.toMatch(/without order flow/);
   }, 60_000);
 });
+
+describe("volumeVsRecent through the store and the replay clock (client.ts#barsWithFlow reads the 10 spans before the first bar)", () => {
+  /** Independent: every print's size in [from, to) (the opening auction print included: it is in volume). */
+  const volume = (prints: Print[], from: number, to: number) => prints.filter((p) => p.t >= from && p.t < to).reduce((v, p) => v + p.size, 0);
+  const expected = (prints: Print[], t: number, span: number) => {
+    if (t - 10 * span < START) return null;
+    const sum = volume(prints, t - 10 * span, t);
+    return sum > 0 ? Math.floor((100 * 10 * volume(prints, t, t + span)) / sum) / 100 : null;
+  };
+
+  it("is the bar's volume over the mean of the 10 spans before it, null for the session's first 10 bars, for every bar of a large call", async () => {
+    const w = await world(31, "mixed", "2024-03-05T21:30:00Z");
+    const { bars } = await w.bars(3);
+    let given = 0;
+    for (const b of bars) {
+      const t = Date.parse(b.t);
+      expect(b.flow.volume, b.t).toBe(volume(w.g.prints, t, t + 3 * MIN));
+      expect(b.flow.volumeVsRecent, b.t).toBe(expected(w.g.prints, t, 3 * MIN));
+      if (b.flow.volumeVsRecent !== null) given++;
+    }
+    expect(given).toBe(bars.length - 10);
+  }, 60_000);
+
+  it("a call of one bar has its value too (its 10 spans are read though no bar of the call is among them), and so does a bar past the session reads' reach", async () => {
+    const w = await world(31, "mixed", "2024-03-05T20:00:00Z");
+    const one = await w.bars(5, { limit: 1, endTime: "2024-03-05T19:00:00Z" });
+    const t = Date.parse(one.bars[0].t);
+    expect(one.bars[0].flow.volumeVsRecent).toBe(expected(w.g.prints, t, 5 * MIN));
+    expect(one.bars[0].flow.volumeVsRecent).not.toBeNull();
+    w.setNow(Z("2024-03-12T20:00:00Z"));
+    const far = await w.bars(5, { limit: 1, endTime: "2024-03-05T19:00:00Z" });
+    expect(far.bars[0].flow).toMatchObject({ cvd: null, volumeVsRecent: one.bars[0].flow.volumeVsRecent });
+  }, 60_000);
+});

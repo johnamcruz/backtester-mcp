@@ -6,6 +6,8 @@ import {
   barReads,
   cumulativeDeltas,
   flowWindow,
+  recentSpansRead,
+  recentVolumeSums,
   rthCumulativeDeltas,
   sessionVolumeNormals,
   rthWindow,
@@ -81,13 +83,16 @@ export function spanMinutes(unit: string, unitNumber: number): number | null {
   return unit === "minute" ? unitNumber : unit === "hour" ? unitNumber * 60 : null;
 }
 
-/** The minutes [from, to] the bars' flow and windows read (null: no bar has a usable time). */
+/**
+ * The minutes [from, to] the bars' flow and windows read (null: no bar has a usable time): back far enough for the
+ * deepest window and for the RECENT_BARS spans before the first bar (volumeVsRecent; none for bars too long to have them), as live's withFlow.
+ */
 export function flowRange(bars: Array<{ t: string }>, minutes: number, windows: number[]): { from: number; to: number } | null {
   const span = minutes * MINUTE_MS;
   const starts = bars.map((b) => Date.parse(b.t)).filter(Number.isFinite);
   if (!starts.length) return null;
   const deepest = Math.max(1, ...windows);
-  return { from: Math.min(...starts) - (deepest - 1) * span, to: Math.max(...starts) + span - MINUTE_MS };
+  return { from: Math.min(...starts) - Math.max(deepest - 1, recentSpansRead(minutes)) * span, to: Math.max(...starts) + span - MINUTE_MS };
 }
 
 /** Every bar with empty flow and null windows. */
@@ -99,7 +104,7 @@ export function plainFlow<B extends { t: string }>(bars: B[], windows: number[])
 /**
  * The bars with their flow from the minute records (flowtools.ts#withFlow). `now` is the replay clock (the reach of
  * cvd and rthCvd, sessionReach) and `tick` the flow source's tick size (the stacked fields need it; poc does not).
- * `byMinute` must hold the minutes of the bars and, for cvd and rthCvd, every minute from sessionReadFrom() on. The
+ * `byMinute` must hold the minutes of the bars (from flowRange: with the RECENT_BARS spans before them) and, for cvd and rthCvd, every minute from sessionReadFrom() on. The
  * result's `sessionNote` is set when a bar falls outside the reach (live's `orderFlow.sessionNote`).
  */
 export function flowBars<B extends { t: string }>(
@@ -140,11 +145,13 @@ export function flowBars<B extends { t: string }>(
   };
   // The session's normal volume per minute before each in-reach bar (the stacked runs' VsNormal; flowtools.ts#withFlow), one pass for all of them.
   const normals = sessionVolumeNormals(byMinute, reach, minutes);
+  // The volume of the RECENT_BARS spans before each bar (volumeVsRecent; flowtools.ts#withFlow), from the same minutes as the bars.
+  const recent = recentVolumeSums(spanFlow, starts, minutes);
   const out = bars.map((b) => {
     // A time that does not parse (NaN) finds no minutes: empty flow and null windows.
     const start = Date.parse(b.t);
     const f = spanFlow(start);
-    const r = f.complete ? barReads(byMinute, start, minutes, f.vwap, reads.tick, cvd, rthCvd, inReach(start) ? sessionOf(lastOf(start)) : null, normals.get(start) ?? null) : { ...EMPTY_BAR_READS };
+    const r = f.complete ? barReads(byMinute, start, minutes, f.vwap, reads.tick, cvd, rthCvd, inReach(start) ? sessionOf(lastOf(start)) : null, normals.get(start) ?? null, recent.get(start) ?? null) : { ...EMPTY_BAR_READS };
     return { ...b, flow: { ...f, ...r, windows: Object.fromEntries(windows.map((n) => [String(n), flowWindow(spanFlow, start, span, n)])) } };
   });
   const sessionNote =
