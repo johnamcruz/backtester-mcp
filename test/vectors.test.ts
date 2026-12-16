@@ -23,7 +23,7 @@ const DIR = join(import.meta.dirname, "vectors", "projectx");
 import { PROJECTX_COMMIT } from "./flowvectors.js";
 export { PROJECTX_COMMIT };
 const SHA256: Record<string, string> = {
-  "bars-and-session.json": "abb09f14607239a60a0e326b2940748d98ebf9093f520a542389abe537e22d87",
+  "bars-and-session.json": "cbc5da768ab76a0219f9f6f7452d77b36e9419e31cf42a8e204612669347b04d",
   "book-fields.json": "87b8d5a225ba406a867b6fa405b0e0700cdd9d32bdca1a31a2a8d3049a1b135e",
   "completeness.json": "c72edf1eabb9f92dd629f0deeb82e14f4ebc20d67582de2e2731d800f2212455",
   "level-flow.json": "853984267056cbe82383bd54d87332a0d9d06be094518636a232b7ce37fee2b9",
@@ -32,9 +32,10 @@ const SHA256: Record<string, string> = {
   "opening-auction-mismatch.json": "655cc5c4a9c61fca517112eb93ae4083816e0f142fdb9d50df676cd56ee9b32c",
   "opening-auction-silence.json": "0be7d6e24ae2a278600c3493630d16fd6d6c8c33b9411cb52b6c0bacf321f278",
   "opening-auction-skipped.json": "213aa113f5e175fa5a3c632b2973f94a3fbcea8ec20e75145cb1c4137eba44b0",
-  "opening-auction.json": "2dab5e1e0d4803da49ab1c5dd6ec31b61b605ff9b0cae22326c4ad6decf706d5",
-  "rth-reads.json": "9694cdaa51c64d98549effd2c58073f1d816aa7d6f8154f7e346f6f2ba59d9a5",
-  "stacked-runs.json": "85c2503e55e9781c73005ff727aaf9b301f714f81ae11b1456522f4b820eb4f6",
+  "opening-auction.json": "67ebeb27056ff7914f10226a66489dda078e3d0bfa66d4d8e05674e7b9ee0443",
+  "rth-reads.json": "c1cab6d8be2549611f86c60c0fb965009a217a9f6d98b4894ee8a0526ad6f541",
+  "stack-zone.json": "2d2d61451e2ba807b4f55f6b8ee6c734b5013fb1ae7078a3c793cef677f1c7d1",
+  "stacked-runs.json": "826cbd70ae3e41ee133d875014cbcebf15705ae8b198d60facec41796aab32ee",
   "trade-fields.json": "90f4521bf55447946694e64dbf6d4fa46b8009a430dab0daad1fe9ac12da98d8",
 };
 
@@ -86,8 +87,18 @@ const printFields = (call: number, row: number, why: string, size: number) =>
   ).map(([field, live, history]): Exception => ({ call, path: ["rows", row, field], live, history, why }));
 
 const MISMATCH = "17:00 CT's minute: the quote feed's session volume rose by 300 contracts the trade feed never delivered (the trade-feed cross-check); history has no quote-volume feed";
-/** Every field where history can't match live, with the reason. Only completeness.json and opening-auction-mismatch.json have any. */
+/** Every field where history can't match live, with the reason. Only completeness.json, opening-auction-mismatch.json and rth-reads.json have any. */
 const EXCEPTIONS: Record<string, Exception[]> = {
+  "rth-reads.json": [
+    {
+      call: 6,
+      path: ["bars", 0, "flow", "volumeVsRecent"],
+      live: null,
+      // 12 contracts over the 3-minute bar from 14:28Z against its 10 spans from 13:58Z: 4 + 9 x 12 = 112; 10 x 12 / 112 = 1.0714.
+      history: 1.07,
+      why: "13:58Z (in the first of the bar's 10 spans): the feed's silence since the CDT day's last message ends at 13:58:10 and touches the minute (receive-time liveness), so it is incomplete in live; history has no receive time and the minute's data is there",
+    },
+  ],
   "opening-auction-mismatch.json": [
     { call: 2, path: ["rows", 0, "complete"], live: false, history: true, why: `22:00: ${MISMATCH}` },
     { call: 2, path: ["rows", 0, "cumDelta"], live: null, history: 0, why: "follows from 22:00 being complete in history" },
@@ -176,7 +187,7 @@ describe("projectx-mcp's golden order-flow vectors", () => {
   it("the expected results of every served call are compared (none skipped by accident)", () => {
     const served = files.flatMap((f) => load(f).steps.filter((s) => "call" in s && !NOT_SERVED.has(s.call.tool)));
     const count = (tool: string) => served.filter((s) => "call" in s && s.call.tool === tool).length;
-    expect([count("get_order_flow"), count("get_footprint"), count("get_bars"), count("get_level_flow"), served.length]).toEqual([24, 2, 12, 10, 48]);
+    expect([count("get_order_flow"), count("get_footprint"), count("get_bars"), count("get_level_flow"), served.length]).toEqual([25, 2, 14, 10, 51]);
     expect(files.every((f) => expectedResults(load(f)).every((e) => e !== undefined))).toBe(true);
   });
 
