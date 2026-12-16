@@ -23,12 +23,18 @@ const DIR = join(import.meta.dirname, "vectors", "projectx");
 import { PROJECTX_COMMIT } from "./flowvectors.js";
 export { PROJECTX_COMMIT };
 const SHA256: Record<string, string> = {
-  "bars-and-session.json": "b0a03202984474ddb6e73f6b8c2cab7a75e6a2b200937bbf016821d2cf743aeb",
+  "bars-and-session.json": "abb09f14607239a60a0e326b2940748d98ebf9093f520a542389abe537e22d87",
   "book-fields.json": "87b8d5a225ba406a867b6fa405b0e0700cdd9d32bdca1a31a2a8d3049a1b135e",
   "completeness.json": "c72edf1eabb9f92dd629f0deeb82e14f4ebc20d67582de2e2731d800f2212455",
   "level-flow.json": "853984267056cbe82383bd54d87332a0d9d06be094518636a232b7ce37fee2b9",
-  "rth-reads.json": "0e5d3182ace167d05b1d96c4ba2724c787503285d732d67b0e7b6cf1399082bc",
-  "stacked-runs.json": "eb6df259a83db0d1d7f6f3a24b6335c0bc3cf8bdc85e8a803490077e4eca0e12",
+  "opening-auction-flagged.json": "ae6749d8a830b167200d141add14b5d082a13c59e1e536a617f3b87b69234174",
+  "opening-auction-late.json": "11b195c5d029e336a3163fa99b4faa7e103d9bfa33a27634af248b26c2a4c020",
+  "opening-auction-mismatch.json": "655cc5c4a9c61fca517112eb93ae4083816e0f142fdb9d50df676cd56ee9b32c",
+  "opening-auction-silence.json": "0be7d6e24ae2a278600c3493630d16fd6d6c8c33b9411cb52b6c0bacf321f278",
+  "opening-auction-skipped.json": "213aa113f5e175fa5a3c632b2973f94a3fbcea8ec20e75145cb1c4137eba44b0",
+  "opening-auction.json": "2dab5e1e0d4803da49ab1c5dd6ec31b61b605ff9b0cae22326c4ad6decf706d5",
+  "rth-reads.json": "9694cdaa51c64d98549effd2c58073f1d816aa7d6f8154f7e346f6f2ba59d9a5",
+  "stacked-runs.json": "85c2503e55e9781c73005ff727aaf9b301f714f81ae11b1456522f4b820eb4f6",
   "trade-fields.json": "90f4521bf55447946694e64dbf6d4fa46b8009a430dab0daad1fe9ac12da98d8",
 };
 
@@ -79,8 +85,18 @@ const printFields = (call: number, row: number, why: string, size: number) =>
     ] as const
   ).map(([field, live, history]): Exception => ({ call, path: ["rows", row, field], live, history, why }));
 
-/** Every field where history can't match live, with the reason. Only completeness.json has any. */
+const MISMATCH = "17:00 CT's minute: the quote feed's session volume rose by 300 contracts the trade feed never delivered (the trade-feed cross-check); history has no quote-volume feed";
+/** Every field where history can't match live, with the reason. Only completeness.json and opening-auction-mismatch.json have any. */
 const EXCEPTIONS: Record<string, Exception[]> = {
+  "opening-auction-mismatch.json": [
+    { call: 2, path: ["rows", 0, "complete"], live: false, history: true, why: `22:00: ${MISMATCH}` },
+    { call: 2, path: ["rows", 0, "cumDelta"], live: null, history: 0, why: "follows from 22:00 being complete in history" },
+    { call: 2, path: ["rows", 1, "cumDelta"], live: null, history: 4, why: "follows from 22:00 being complete in history" },
+    { call: 2, path: ["cumulativeDelta", "value"], live: null, history: 4, why: "follows from 22:00 being complete in history" },
+    { call: 2, path: ["cumulativeDelta", "note"], live: "Unknown: not every minute since the session start (17:00 CT) is complete in live or recorded data.", history: undefined, why: "follows from 22:00 being complete in history" },
+    { call: 3, path: ["complete"], live: false, history: true, why: `${MISMATCH}: live does not let the opening print stand in a contradicted minute` },
+    { call: 3, path: ["note"], live: "Incomplete: a print in a band had no known aggressor side.", history: undefined, why: "follows from the same" },
+  ],
   "completeness.json": [
     { call: 1, path: ["rows", 2, "complete"], live: false, history: true, why: "22:04: a silence over 10 s between hub messages (receive-time liveness); history has no receive time and its data is there" },
     { call: 1, path: ["rows", 4, "complete"], live: false, history: true, why: "22:06: the quote feed's session volume rose with no print (the trade-feed cross-check); history has no quote-volume feed" },
@@ -115,7 +131,7 @@ const setAt = (o: any, path: Array<string | number>, v: unknown) => {
 };
 
 describe("projectx-mcp's golden order-flow vectors", () => {
-  it("are the seven documented scenarios, byte for byte the pinned copies", () => {
+  it("are the documented scenarios, byte for byte the pinned copies", () => {
     expect(files).toEqual(Object.keys(SHA256).sort());
     for (const f of files) {
       expect(sha(raw(f)), f).toBe(SHA256[f]);
@@ -160,7 +176,7 @@ describe("projectx-mcp's golden order-flow vectors", () => {
   it("the expected results of every served call are compared (none skipped by accident)", () => {
     const served = files.flatMap((f) => load(f).steps.filter((s) => "call" in s && !NOT_SERVED.has(s.call.tool)));
     const count = (tool: string) => served.filter((s) => "call" in s && s.call.tool === tool).length;
-    expect([count("get_order_flow"), count("get_footprint"), count("get_bars"), count("get_level_flow"), served.length]).toEqual([12, 2, 10, 5, 29]);
+    expect([count("get_order_flow"), count("get_footprint"), count("get_bars"), count("get_level_flow"), served.length]).toEqual([24, 2, 12, 10, 48]);
     expect(files.every((f) => expectedResults(load(f)).every((e) => e !== undefined))).toBe(true);
   });
 

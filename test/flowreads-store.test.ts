@@ -10,7 +10,8 @@ import { Z, builtStore } from "./storefixture.js";
  * cvd, rthCvd, poc and the stacked imbalances through the whole replay path: synthetic order-book parquet -> the derived
  * store (flow files with per-price volume) -> get_bars at a replay clock. Every minute of the session carries a quote
  * (bid P - 0.25, ask P) and prints at the ask (buyer aggressor) and at the bid (seller), so the sides are known by
- * construction and every expectation below is computed from the generated prints, not from the code under test.
+ * construction (the session's first print is the opening auction print: in no side) and every expectation below is computed
+ * from the generated prints, not from the code under test.
  * Tuesday 2024-03-05 (EST, CT = UTC-6): session start Mon 17:00 CT = 23:00Z, 08:30 CT = 14:30Z, 15:00 CT = 21:00Z.
  */
 const MIN = 60_000;
@@ -35,6 +36,8 @@ interface Print {
   price: number;
   size: number;
   side: "buy" | "sell";
+  /** The session's first print: the opening auction print, in no side (orderflow.ts#openingAuction). */
+  auction?: boolean;
 }
 
 /** The generated session: the L1 rows by ET day and every print with its known side. */
@@ -52,7 +55,7 @@ function generate(seed: number, mode: Mode) {
       const size = 1 + Math.floor(r() * 9);
       const price = side === "buy" ? ask : bid;
       l1.push([t + 1000 * (i + 1), 2, price, size]);
-      prints.push({ t: t + 1000 * (i + 1), price, size, side });
+      prints.push({ t: t + 1000 * (i + 1), price, size, side, ...(prints.length === 0 ? { auction: true } : {}) });
     }
   }
   const midnight = Z("2024-03-05T05:00:00Z"); // 00:00 ET Tuesday
@@ -78,7 +81,7 @@ async function world(seed: number, mode: Mode, now: string, only?: string) {
 }
 
 /** Independent sums over the generated prints, from `from` to `to` (exclusive end). */
-const delta = (prints: Print[], from: number, to: number) => prints.filter((p) => p.t >= from && p.t < to).reduce((v, p) => v + (p.side === "buy" ? p.size : -p.size), 0);
+const delta = (prints: Print[], from: number, to: number) => prints.filter((p) => p.t >= from && p.t < to && !p.auction).reduce((v, p) => v + (p.side === "buy" ? p.size : -p.size), 0);
 
 describe("cvd and rthCvd through the store and the replay clock", () => {
   it("cvd(bar) - cvd(previous bar) === delta(bar); cvd and rthCvd are the independent sums; rthCvd is null outside 08:30-15:00 CT", async () => {
@@ -113,7 +116,7 @@ describe("cvd and rthCvd through the store and the replay clock", () => {
     let withStack = 0;
     for (const b of bars.slice(-120)) {
       const t = Date.parse(b.t);
-      const inBar = w.g.prints.filter((p) => p.t >= t && p.t < t + 3 * MIN);
+      const inBar = w.g.prints.filter((p) => p.t >= t && p.t < t + 3 * MIN && !p.auction);
       const bid = new Map<number, number>();
       const ask = new Map<number, number>();
       for (const p of inBar) (p.side === "buy" ? ask : bid).set(p.price, ((p.side === "buy" ? ask : bid).get(p.price) ?? 0) + p.size);

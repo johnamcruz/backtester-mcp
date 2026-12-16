@@ -145,6 +145,9 @@ describe("storeLevelFlow: the values from the tape and the visible book", () => 
     expect(await why({ contract: "M24" })).toMatch(/another contract month \(M24\)/);
     expect(await why({ noTape: Math.floor(T / 60_000) * 60_000 })).toMatch(/no trade tape/);
     expect(await why({ prints: [[T + 2_000, 99.75, 8, 0]] })).toMatch(/no known aggressor side/);
+    // Side code 2 on the tape: an opening auction print (no side, not a gap): complete, in no side's values, still the largest print.
+    const auction = await storeLevelFlow(source({ prints: [[T + 2_000, 99.75, 8, 2], [T + 3_000, 99.75, 1, -1]] }), args);
+    expect([auction.complete, auction.levels[0].atSell, auction.levels[0].atBuy, auction.levels[0].largestPrint, auction.levels[0].largestPrintSide, auction.levels[0].delta60s]).toEqual([true, 1, 0, 8, null, -1]);
     // A minute of the window with no L1 row: a gap in the data.
     // The row cap refuses before anything is decoded.
     let decoded = 0;

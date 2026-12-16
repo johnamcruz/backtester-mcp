@@ -84,6 +84,122 @@ describe("trade side inference (history has no aggressor flag)", () => {
   });
 });
 
+describe("the opening auction print (orderflow.ts#openingAuction on the inferred sides)", () => {
+  /** 2024-03-05 23:00Z: 18:00 ET, a trading-day start (17:00 CT). */
+  const S = Date.parse("2024-03-05T23:00:00Z");
+  /** An engine at a session stretch's start: reset, and the data present from `from` (the store's call). */
+  const opened = (from = S) => {
+    const prints: Array<[number, string | null, boolean]> = [];
+    const e = engine({ onPrint: (t, _p, size, side, auction) => void prints.push([size, side, auction]) });
+    e.reset(us(S));
+    e.live(from);
+    return { e, prints };
+  };
+
+  it("the trading day's first print, unsided, and every unsided print at its exchange time (µs): volume only, not a gap", () => {
+    const { e, prints } = opened();
+    e.trade(us(S) + 70_139, 18246, 19);
+    e.trade(us(S) + 70_139, 18246, 2);
+    e.quoteState(us(S) + 70_444, q(18245.75, 3, 18246.25, 4));
+    e.trade(us(S) + 80_000, 18246.25, 3); // at the ask: a buy
+    expect(rec(e, S)).toMatchObject({ auctionVolume: 21, sidelessVolume: 0, bv: 3, sv: 0, volume: 24, trades: 3, complete: true, high: 18246.25, low: 18246, maxPrint: 19 });
+    expect(prints).toEqual([[19, null, true], [2, null, true], [3, "buy", false]]);
+  });
+
+  it("a sideless print 1 µs after the opening print is a gap; the tick rule after the opening print is unchanged", () => {
+    const { e } = opened();
+    e.trade(us(S) + 70_139, 18246, 19);
+    e.trade(us(S) + 70_140, 18246, 1); // same price, no quote yet: no side, and not the opening print
+    e.trade(us(S) + 70_141, 18246.25, 2); // an up-tick from the opening print's price: a buy, as before
+    expect(rec(e, S)).toMatchObject({ auctionVolume: 19, sidelessVolume: 1, bv: 2, complete: false });
+  });
+
+  it("a delayed open: the first print 87 s after 18:00 ET is still the opening print, after a crossed pre-open quote", () => {
+    const { e } = opened();
+    e.quoteState(us(S) + 37_283_401, q(19000, 11, 18939.75, 1));
+    e.trade(us(S) + 87_140_023, 18956.5, 20); // crossed quote: no side from it, no tick yet
+    expect(rec(e, S + MIN)).toMatchObject({ auctionVolume: 20, sidelessVolume: 0, complete: true });
+  });
+
+  it("never without the data present from the trading-day start: a reset alone (00:00 ET without a carried state), or data from later", () => {
+    const e = engine();
+    e.reset(us(S));
+    e.trade(us(S) + 70_139, 18246, 19);
+    expect(rec(e, S)).toMatchObject({ auctionVolume: 0, sidelessVolume: 19, complete: false });
+    const { e: late } = opened(S + 1);
+    late.trade(us(S) + 70_139, 18246, 19);
+    expect(rec(late, S)).toMatchObject({ auctionVolume: 0, sidelessVolume: 19, complete: false });
+    // A reset ends what `live` stated: the next stretch needs its own.
+    const { e: r } = opened();
+    r.reset(us(S) + 10);
+    r.trade(us(S) + 70_139, 18246, 19);
+    expect(rec(r, S)).toMatchObject({ auctionVolume: 0, sidelessVolume: 19 });
+  });
+
+  it("a first print after a pre-open quote: the inferred side is no flag, it is the opening print; a later sideless print is a gap", () => {
+    const { e, prints } = opened();
+    e.quoteState(us(S) + 10, q(18245.75, 3, 18246.25, 4));
+    e.trade(us(S) + 70_139, 18246.25, 19); // the quote rule would call it a buy
+    e.trade(us(S) + 90_000, 18246, 1); // inside the spread, a down-tick from the opening price: a sell (tick rule as before)
+    e.reset(us(S) + 100_000);
+    e.trade(us(S) + 110_000, 18246, 2); // after a reset without `live`: no side, a gap
+    expect(rec(e, S)).toMatchObject({ auctionVolume: 19, bv: 0, sv: 1, sidelessVolume: 2 });
+    expect(prints.slice(0, 2)).toEqual([[19, null, true], [1, "sell", false]]);
+  });
+
+  it("not without an L1 row in every minute from 17:00 CT to the first print (a hole may have held the real first print)", () => {
+    const { e } = opened();
+    e.quoteState(us(S) + 5_000, q(18245.75, 3, 18246.25, 4));
+    // Minute S itself without an L1 row (the data starts a minute late): never the opening print.
+    const { e: g } = opened();
+    g.quoteState(us(S + MIN) + 5_000, q(18245.75, 3, 18246.25, 4));
+    g.trade(us(S + 2 * MIN) + 100, 18246, 5);
+    expect(rec(g, S + 2 * MIN)).toMatchObject({ auctionVolume: 0, sidelessVolume: 5 });
+    // Minute S + 1 has no L1 row; the first print comes at S + 2m.
+    e.trade(us(S + 2 * MIN) + 100, 18246, 5);
+    expect(rec(e, S + 2 * MIN)).toMatchObject({ auctionVolume: 0 });
+    // Every minute with a row: the same print is the opening print.
+    const { e: f } = opened();
+    f.quoteState(us(S) + 5_000, q(18245.75, 3, 18246.25, 4));
+    f.quoteState(us(S + MIN) + 5_000, q(18245.75, 2, 18246.25, 4));
+    f.trade(us(S + 2 * MIN) + 100, 18246, 5);
+    expect(rec(f, S + 2 * MIN)).toMatchObject({ auctionVolume: 5, sidelessVolume: 0, complete: true });
+  });
+
+  it("a given side (a converted live print) comes with live's verdict, used only for a print without a side", () => {
+    const { e } = opened();
+    e.trade(us(S) + 70_000, 18246, 19, null, false, true);
+    e.trade(us(S) + 71_000, 18246, 4, "buy", false, true);
+    e.trade(us(S) + 72_000, 18246, 1, null);
+    expect(rec(e, S)).toMatchObject({ auctionVolume: 19, bv: 4, sidelessVolume: 1 });
+  });
+
+  it("the open state and what `live` stated carry over 00:00 ET with the rest", () => {
+    const { e } = opened();
+    e.trade(us(S) + 70_139, 18246, 19);
+    const c = e.carry();
+    expect([c.open, c.liveSince]).toEqual([{ session: S, t: S + 70.139 }, S]);
+    // After 00:00 ET (05:00Z): an unsided print (no quote yet in this sketch, no price change) is a gap, not the open.
+    const mid = Date.parse("2024-03-06T05:00:00Z");
+    const next = engine({ carry: c });
+    next.trade(us(mid) + 1_000, 18246, 3);
+    expect(rec(next, mid)).toMatchObject({ auctionVolume: 0, sidelessVolume: 3 });
+    // A restore that dropped the open still can't pass it for the open: the evening's minutes are not in this engine.
+    const dropped = engine({ carry: { ...c, open: null } });
+    dropped.trade(us(mid) + 1_000, 18246, 3);
+    expect(rec(dropped, mid)).toMatchObject({ auctionVolume: 0, sidelessVolume: 3 });
+    // No print before midnight (open null, data present since 17:00 CT): the engine has no L1 rows of the evening's
+    // minutes, so it can't show none was missed: a gap, never the open.
+    const quiet = opened().e;
+    quiet.quoteState(us(S) + 5_000, q(18245.75, 3, 18246.25, 4));
+    const qc = quiet.carry();
+    expect([qc.open, qc.liveSince]).toEqual([null, S]);
+    const after = engine({ carry: qc });
+    after.trade(us(mid) + 1_000, 18246, 2);
+    expect(rec(after, mid)).toMatchObject({ auctionVolume: 0, sidelessVolume: 2 });
+  });
+});
+
 describe("quote OFI (Cont, Kukanov & Stoikov) from L1 states", () => {
   it("ofiEvent by hand, and null with a missing price or size", () => {
     // bid up a tick with 3 (+3), ask unchanged at 100.5 size 8 -> 6 (-6 + 8 = +2): e = 3 + 2 = 5

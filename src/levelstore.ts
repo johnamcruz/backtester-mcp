@@ -16,7 +16,7 @@
  * - Baselines: the store's flow minutes (flowstore.ts) of the session before since's minute.
  * - Complete only when the window lies in one trading session, every minute of it has the day's tape, the day has L2,
  *   the book is valid (both sides seen) at since and at asOf, no asked level was unknown when it changed, and no print in
- *   a band lacks a side. Nothing at or after asOf + 1 ms is read (asOf is clamped to the replay clock by the caller).
+ *   a band lacks a side (an opening auction print, side code 2 on the tape, is not a gap). Nothing at or after asOf + 1 ms is read (asOf is clamped to the replay clock by the caller).
  */
 import { etDate, type EtDate } from "./calendar.js";
 import type { QuoteState } from "./events.js";
@@ -190,6 +190,8 @@ export interface StoreLevelArgs {
 }
 
 const sideOf = (s: number): LevelPrint["side"] => (s === 1 ? "buy" : s === -1 ? "sell" : null);
+/** A tape print as get_level_flow takes it: side code 2 is an opening auction print (no side, not a gap; tape.ts). */
+const printOf = (t: number, price: number, size: number, s: number): LevelPrint => (s === 2 ? { t, price, size, side: null, auction: true } : { t, price, size, side: sideOf(s) });
 
 /** The trading session (merged across 00:00 ET) holding `t`, from the stored days around it; null when none. */
 function sessionAt(src: LevelSource, root: string, t: number): [number, number] | null {
@@ -313,7 +315,7 @@ export async function storeLevelFlow(src: LevelSource, a: StoreLevelArgs): Promi
       missing = true;
       continue;
     }
-    for (let k = 0; k < p.t.length; k++) if (p.t[k] >= start && p.t[k] <= asOf) prints.push({ t: p.t[k], price: p.price[k], size: p.size[k], side: sideOf(p.side[k]) });
+    for (let k = 0; k < p.t.length; k++) if (p.t[k] >= start && p.t[k] <= asOf) prints.push(printOf(p.t[k], p.price[k], p.size[k], p.side[k]));
   }
   if (missing) reasons.push("no trade tape for part of the window (not built, another contract month, or a day without L1)");
   // The approach: the last print at or before since, back through the session (across 00:00 ET), never before a data
@@ -328,7 +330,7 @@ export async function storeLevelFlow(src: LevelSource, a: StoreLevelArgs): Promi
       // floor is a minute boundary (a hole's end, since's minute less the look-back, or a session start): every print of
       // the minutes searched is at or after it.
       if (p.t[k] <= since) {
-        before = { t: p.t[k], price: p.price[k], size: p.size[k], side: sideOf(p.side[k]) };
+        before = printOf(p.t[k], p.price[k], p.size[k], p.side[k]);
         break;
       }
     }
