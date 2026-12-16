@@ -2,11 +2,11 @@ import {
   EMPTY_BAR_FLOW,
   EMPTY_BAR_READS,
   MINUTE_MS,
-  RECENT_BARS,
   barFlow,
   barReads,
   cumulativeDeltas,
   flowWindow,
+  recentSpansRead,
   recentVolumeSums,
   rthCumulativeDeltas,
   sessionVolumeNormals,
@@ -85,14 +85,14 @@ export function spanMinutes(unit: string, unitNumber: number): number | null {
 
 /**
  * The minutes [from, to] the bars' flow and windows read (null: no bar has a usable time): back far enough for the
- * deepest window and for the RECENT_BARS spans before the first bar (volumeVsRecent), as live's withFlow.
+ * deepest window and for the RECENT_BARS spans before the first bar (volumeVsRecent; none for bars too long to have them), as live's withFlow.
  */
 export function flowRange(bars: Array<{ t: string }>, minutes: number, windows: number[]): { from: number; to: number } | null {
   const span = minutes * MINUTE_MS;
   const starts = bars.map((b) => Date.parse(b.t)).filter(Number.isFinite);
   if (!starts.length) return null;
   const deepest = Math.max(1, ...windows);
-  return { from: Math.min(...starts) - Math.max(deepest - 1, RECENT_BARS) * span, to: Math.max(...starts) + span - MINUTE_MS };
+  return { from: Math.min(...starts) - Math.max(deepest - 1, recentSpansRead(minutes)) * span, to: Math.max(...starts) + span - MINUTE_MS };
 }
 
 /** Every bar with empty flow and null windows. */

@@ -1220,8 +1220,9 @@ export class ReplayExchange {
       const sessionFrom = sessionReadFrom(bars, minutes, cutoff);
       const rec = this.run.flowRecords(STORE_ROOT, c.expiry, sessionFrom === null ? range.from : Math.min(range.from, sessionFrom), range.to, cutoff);
       if (!rec) return plain("The derived store has no order flow: build it with build-store (it builds the flow unless --no-flow).");
-      // The note lists the bars' own range, not the earlier days only the session sums read.
-      const missing = rec.missingDays.filter((d) => etDayBounds(d).end > range.from);
+      // The note lists the bars' own range (with their windows), not the earlier days only the session sums or volumeVsRecent's spans read.
+      const ownFrom = Math.min(...bars.map((b) => Date.parse(b.t)).filter(Number.isFinite)) - (Math.max(1, ...windows) - 1) * minutes * 60_000;
+      const missing = rec.missingDays.filter((d) => etDayBounds(d).end > ownFrom);
       const flowed = flowBars(rec.byMinute, bars, minutes, windows, largePrint, { now: cutoff, tick: FLOW_TICK });
       return {
         bars: flowed.bars,

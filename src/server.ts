@@ -416,7 +416,7 @@ export function createServer(deps: Deps): McpServer {
         "poc (price with the most volume in the bar), stackedBuy/stackedSell (longest run of consecutive ticks flagged by the footprint's buy/sell imbalance rule at ratio 3; 0 = none; the higher run on a tie) with stackedBuyLow/High and stackedSellLow/High (that run's prices), " +
         "stackedBuyVolume/stackedSellVolume (contracts the aggressive side traded across that run's levels; 0 = no run) and stackedBuyVsNormal/stackedSellVsNormal (that volume per bar minute over the session's median volume per minute before the bar, the median of normalMinutes minutes), " +
         "stackedBuyMinRatio/stackedSellMinRatio (the smallest ratio across that run's levels, rounded down to 2 decimals; null with no run), " +
-        "volumeVsRecent (the bar's volume over the mean volume of the 10 same-size bars before it, rounded down to 2 decimals; null unless all 10 are complete and in the bar's session from 17:00 CT), " +
+        "volumeVsRecent (the bar's volume over the mean volume of the 10 same-size bar spans before it, rounded down to 2 decimals; null unless all 10 are complete and in the bar's session from 17:00 CT, so always null for bars over 136 minutes), " +
         "and `windows` (ofiTrade and delta over the last n bar spans for each n in flowWindows), summed from per-minute order flow of the local order-book history " +
         "(aggressor sides inferred from the quote, then the tick rule; exchange times). Every value is null unless all the bar's minutes are complete (cvd and rthCvd also need every minute since their start). " +
         "MNQ bars carry NQ's flow (same contract month); other contracts and the CSV series carry none.",
